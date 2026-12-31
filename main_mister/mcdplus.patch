@@ -1,0 +1,396 @@
+diff --git a/scaler.cpp b/scaler.cpp
+index 317b4a8..609c119 100644
+--- a/scaler.cpp
++++ b/scaler.cpp
+@@ -30,6 +30,9 @@ const int VEC_WIDTH = 16;
+ #include "shmem.h"
+ #include "file_io.h"
+ #include "menu.h"
++#include "user_io.h"
++#include "hardware.h"
++#include "support.h"
+ 
+ #ifdef PROFILING
+ #include "profiling.h"
+@@ -685,3 +688,69 @@ void screenshot_cb(void)
+ 	}
+     
+ }
++
++// MCD+: contador de colores distintos en la imagen original del juego (sin menus ni filtros del escalador).
++// Dos veces por segundo; copia y cuenta en el hilo auxiliar para no frenar el principal.
++static std::atomic<bool> colores_contando{false};
++static std::atomic<int> colores_total{-1};
++bool colores_opcion = false; // el core cargado lleva la opcion (user_io_read_confstr)
++
++static void cuenta_colores()
++{
++	static uint32_t tabla[1 << 17];            // direccionamiento abierto; 0 = libre
++	static uint8_t linea[2048 * 3];
++	const uint32_t tope = 100000;
++	int total = -1;
++	mister_scaler *ms = mister_scaler_init();
++	if (ms)
++	{
++		if (ms->width > 0 && ms->width <= 2048 && ms->height > 0 &&
++			ms->header + ms->height * ms->line <= MISTER_SCALER_BUFFERSIZE)
++		{
++			memset(tabla, 0, sizeof(tabla));
++			uint32_t n = 0;
++			for (int y = 0; y < ms->height && n < tope; y++)
++			{
++				memcpy(linea, ms->map + ms->map_off + ms->header + y * ms->line, ms->width * 3);
++				uint32_t antes = 0;
++				for (int x = 0; x < ms->width; x++)
++				{
++					const uint8_t *p = linea + x * 3;
++					uint32_t c = 0x1000000 | (p[0] << 16) | (p[1] << 8) | p[2];
++					if (c == antes) continue;
++					antes = c;
++					uint32_t i = (c * 2654435761u) >> 15;
++					while (tabla[i] && tabla[i] != c) i = (i + 1) & 0x1FFFF;
++					if (!tabla[i]) { tabla[i] = c; n++; }
++				}
++			}
++			total = n;
++		}
++		mister_scaler_free(ms);
++	}
++	colores_total = total;
++	colores_contando = false;
++}
++
++void colores_cb(void)
++{
++	static uint32_t reloj = 0;
++	static bool antes = false;
++	bool activo = user_io_status_get("[120]") && colores_opcion && mgl_get()->done;
++	if (!activo) { antes = false; return; }
++	if (!antes) { antes = true; colores_total = -1; reloj = GetTimer(0); }
++	if (!CheckTimer(reloj) || colores_contando) return;
++	reloj = GetTimer(500);
++
++	int n = colores_total;
++	if (n >= 0)
++	{
++		char msg[32];
++		snprintf(msg, sizeof(msg), "%d colores", n);
++		Info(msg, 1500, 14, 1);
++		FILE *f = access("/tmp/colores.txt", F_OK) ? NULL : fopen("/tmp/colores.txt", "a"); // solo pruebas
++		if (f) { fprintf(f, "%d\n", n); fclose(f); }
++	}
++	colores_contando = true;
++	offload_add_work(cuenta_colores);
++}
+diff --git a/scaler.h b/scaler.h
+index 6991398..bb4c0e6 100644
+--- a/scaler.h
++++ b/scaler.h
+@@ -37,5 +37,7 @@ void mister_scaler_free(mister_scaler *);
+ 
+ void request_screenshot(char *cmd, int scaled = 0);
+ void screenshot_cb(void);
++void colores_cb(void);
++extern bool colores_opcion;
+ 
+ #endif
+diff --git a/support/megacd/megacd.cpp b/support/megacd/megacd.cpp
+index 9f1db3a..0a6de13 100644
+--- a/support/megacd/megacd.cpp
++++ b/support/megacd/megacd.cpp
+@@ -11,6 +11,7 @@
+ #include "../../menu.h"
+ #include "../../cheats.h"
+ #include "megacd.h"
++#include "../megadrive/mdplus.h"
+ 
+ #define SAVE_IO_INDEX 5 // fake download to trigger save loading
+ 
+@@ -20,8 +21,48 @@
+ static int need_reset=0;
+ static uint8_t has_command = 0;
+ 
++// MegaCDPlus core: the next data sector is sent early only when the software already took the previous one
++static int mcd_data_ready()
++{
++	spi_uio_cmd_cont(UIO_CD_GET);
++	spi_w(MCD_GET_SEND_DATA | (1 << 2));
++	uint16_t data = spi_w(0);
++	DisableIO();
++	return (data == 1);
++}
++
++// Only the first sectors after a seek are sent early. Longer continuous reads
++// are video or audio streams, which must keep the drive's own pace.
++static int mcd_short_run()
++{
++	static int next_lba = -1, run = 0;
++	if (cdd.GetLBA() < next_lba || cdd.GetLBA() > next_lba + 8) run = 0;
++	if (cdd.GetLBA() != next_lba)
++	{
++		run++;
++		next_lba = cdd.GetLBA();
++	}
++	return run <= 256;
++}
++
++static int mcd_fast_read()
++{
++	static uint32_t check_timer = 0;
++	static int speed = 0;
++	if (!check_timer || CheckTimer(check_timer))
++	{
++		check_timer = GetTimer(500);
++		const char *name = user_io_get_core_name();
++		speed = (strncasecmp(name, "MegaCDPlus", 10) && strncasecmp(name, "MCDPlus", 7)) ? 0 : user_io_status_get("[67:66]");
++		if (speed > 2) speed = 0;
++	}
++	return speed;
++}
++
+ void mcd_poll()
+ {
++	static uint32_t fast_timer = 0;
++	static uint32_t hold_timer = 0;	// a sector was sent early: keep the next regular one from running over it
+ 	static uint32_t poll_timer = 0;
+ 	static uint8_t last_req = 255;
+ 	static uint8_t adj = 0;
+@@ -50,7 +91,22 @@ void mcd_poll()
+ 			//printf("\x1b[32mMCD: Send status, status = %04X%04X%04X, frame = %u\n\x1b[0m", (uint16_t)((s >> 32) & 0x00FF), (uint16_t)((s >> 16) & 0xFFFF), (uint16_t)((s >> 0) & 0xFFFF), frame);
+ 		}
+ 
+-		cdd.Update();
++		if (hold_timer && CheckTimer(hold_timer)) hold_timer = 0;
++		if (!hold_timer || !cdd.isData || cdd.status != CD_STAT_PLAY || cdd.latency || mcd_data_ready())
++		{
++			cdd.Update();
++			hold_timer = 0;
++			fast_timer = GetTimer((mcd_fast_read() > 1) ? 3 : 6);
++		}
++	}
++	else if (mcd_fast_read() && (!has_command || cdd.fast_stream) && cdd.isData && cdd.status == CD_STAT_PLAY && cdd.latency == 0 && !cdd.slow_only && (cdd.fast_stream || mcd_short_run()) && CheckTimer(fast_timer))
++	{
++		if (mcd_data_ready() || (hold_timer && CheckTimer(hold_timer)))
++		{
++			cdd.Update();
++			hold_timer = GetTimer(13);
++			fast_timer = GetTimer((mcd_fast_read() > 1) ? 3 : 6);
++		}
+ 	}
+ 
+ 
+@@ -168,8 +224,21 @@ void mcd_set_image(int num, const char *filename)
+ 
+ 			if (!same_game)
+ 			{
++				// Discs that do not tolerate any faster clock: tell the core, then load the BIOS again to apply it
++				static int last_slow = 0;
++				if (cdd.slow_only || last_slow)
++				{
++					uint8_t flags[2] = { (uint8_t)(cdd.slow_only ? 1 : 0), 0 };
++					mcd_send_data(flags, 2, 6);
++					sprintf(buf, "%s/boot.rom", HomeDir());
++					user_io_file_tx(buf);
++				}
++				last_slow = cdd.slow_only;
+ 				mcd_load_rom(filename, "cd_bios.rom", 0);
+-				mcd_load_rom(filename, "cart.rom", 1);
++				// Cartridge next to the disc image: its MD+ music comes from the same cue
++				if (mcd_load_rom(filename, "cart.rom", 1)) mdplus_init(filename);
++				// Data cartridge: boots from CD, ROM readable at $400000-$7FFFFF
++				else mcd_load_rom(filename, "data.rom", 2);
+ 				mcd_mount_save(filename);
+ 				cheats_init(filename, 0);
+ 			}
+diff --git a/support/megacd/megacd.h b/support/megacd/megacd.h
+index 6afec94..081a373 100644
+--- a/support/megacd/megacd.h
++++ b/support/megacd/megacd.h
+@@ -49,6 +49,9 @@ public:
+ 	uint8_t status;
+ 	uint8_t isData;
+ 	int loaded;
++	int slow_only;	// disc whose own drive timing does not tolerate fast reads
++	int fast_stream;	// disc made for MCD+ ("MCD+FASTREAD" in its header): fast reads without length limit
++	int GetLBA() { return lba; }
+ 	SendDataFunc SendData;
+ 	int (*CanSendData)(uint8_t type);
+ 
+diff --git a/support/megacd/megacdd.cpp b/support/megacd/megacdd.cpp
+index ee5da24..2a60d1a 100644
+--- a/support/megacd/megacdd.cpp
++++ b/support/megacd/megacdd.cpp
+@@ -240,7 +240,8 @@ int cdd_t::LoadCUE(const char* filename) {
+ int cdd_t::Load(const char *filename)
+ {
+ 	//char fname[1024 + 10];
+-	static char header[32];
++	static char header[0x200];
++	memset(header, 0, sizeof(header));
+ 	fileTYPE *fd_img;
+ 
+ 	Unload();
+@@ -273,14 +274,17 @@ int cdd_t::Load(const char *filename)
+ 
+ 	if (this->toc.chd_f)
+ 	{
+-		mister_chd_read_sector(this->toc.chd_f, 0, 0, 0, 0x10, (uint8_t *)header, this->chd_hunkbuf, &this->chd_hunknum);
++		mister_chd_read_sector(this->toc.chd_f, 0, 0, 0, sizeof(header), (uint8_t *)header, this->chd_hunkbuf, &this->chd_hunknum);
+ 	} else {
+ 		fd_img = &this->toc.tracks[0].f;
+ 
+ 		FileSeek(fd_img, 0, SEEK_SET);
+-		FileReadAdv(fd_img, header, 0x10);
++		FileReadAdv(fd_img, header, sizeof(header));
+ 	}
+ 
++	this->slow_only = memmem(header, sizeof(header), "SILPHEED", 8) ? 1 : 0;
++	this->fast_stream = memmem(header, sizeof(header), "MCD+FASTREAD", 12) ? 1 : 0;
++
+ 	if (this->toc.tracks[0].sector_size)
+ 	{
+ 		this->sectorSize = this->toc.tracks[0].sector_size;
+diff --git a/support/megadrive/mdplus.cpp b/support/megadrive/mdplus.cpp
+index 953d878..05341cd 100644
+--- a/support/megadrive/mdplus.cpp
++++ b/support/megadrive/mdplus.cpp
+@@ -20,6 +20,7 @@
+ // Ring buffer in DDRAM (must match mdp_audio.sv DDRAM_BASE)
+ // DDRAM_BASE in FPGA = 0x6000000 = 0x30000000 >> 3
+ #define MDP_DDRAM_PHYS    0x30000000
++#define MDP_DDRAM_PHYS_CD 0x30200000  // MegaCD core: 0x30000000 is used by sub-68000 extra RAM
+ #define MDP_DDRAM_SIZE    0x10000     // 64KB
+ #define MDP_DDRAM_MASK    0xFFFF
+ 
+@@ -43,7 +44,7 @@ static uint32_t mdp_get_ms();
+ struct mdp_track
+ {
+ 	char wav_path[1024];
+-	int  loop;
++	int  loop;             // 0/1: set by the CUE file (REM NOLOOP / REM LOOP), 2: the game decides
+ 	uint32_t loop_sector;  // sector offset for loop point (588 samples per sector)
+ };
+ 
+@@ -54,6 +55,7 @@ static struct
+ 	int playing;
+ 	int paused;
+ 	int draining;
++	int loop;              // the track being played restarts at its end
+ 	uint32_t drain_until;
+ 	int current_track;
+ 
+@@ -119,6 +121,7 @@ static void parse_cue(const char *cue_path)
+ 			if (tn >= 1 && tn <= MAX_TRACKS)
+ 			{
+ 				cur_track = tn;
++				mdp.tracks[cur_track].loop = 2;
+ 				if (cur_track > mdp.num_tracks)
+ 					mdp.num_tracks = cur_track;
+ 			}
+@@ -152,7 +155,6 @@ static void parse_cue(const char *cue_path)
+ 			{
+ 				strncpy(mdp.tracks[cur_track].wav_path, cur_file,
+ 				        sizeof(mdp.tracks[cur_track].wav_path) - 1);
+-				mdp.tracks[cur_track].loop = 1; // default, REM directives override
+ 			}
+ 		}
+ 	}
+@@ -230,7 +232,7 @@ static void stream_audio(uint16_t rd_ptr)
+ 	uint32_t remaining = mdp.wav_data_size - mdp.wav_position;
+ 	if (remaining == 0)
+ 	{
+-		if (mdp.tracks[mdp.current_track].loop)
++		if (mdp.loop)
+ 		{
+ 			// Seek to loop point (sector * 2352 bytes per sector)
+ 			uint32_t loop_byte = mdp.tracks[mdp.current_track].loop_sector * 2352;
+@@ -314,7 +316,8 @@ void mdplus_init(const char *rom_path)
+ 	close_wav();
+ 	memset(&mdp, 0, sizeof(mdp));
+ 
+-	if (strcasecmp(user_io_get_core_name(1), "MegaDrive"))
++	int is_cd = !strcasecmp(user_io_get_core_name(1), "MegaCD");
++	if (!is_cd && strcasecmp(user_io_get_core_name(1), "MegaDrive"))
+ 		return;
+ 
+ 	char full_rom_path[1024];
+@@ -339,7 +342,7 @@ void mdplus_init(const char *rom_path)
+ 	fclose(test);
+ 
+ 	// Shared with FPGA mdp_audio module
+-	mdp.ddram = (volatile uint8_t *)shmem_map(MDP_DDRAM_PHYS, MDP_DDRAM_SIZE);
++	mdp.ddram = (volatile uint8_t *)shmem_map(is_cd ? MDP_DDRAM_PHYS_CD : MDP_DDRAM_PHYS, MDP_DDRAM_SIZE);
+ 	if (!mdp.ddram) return;
+ 	memset((void *)mdp.ddram, 0, MDP_DDRAM_SIZE);
+ 
+@@ -363,6 +366,10 @@ void mdplus_poll()
+ 	uint8_t track_num, flags, fade_sec, volume;
+ 	ext_read_status(&track_num, &flags, &fade_sec, &volume);
+ 
++	// FLAG_LOOP is not a command: it stays set after a "play and loop"
++	int loop_cmd = (flags & FLAG_LOOP) ? 1 : 0;
++	flags &= ~FLAG_LOOP;
++
+ 	if (!flags)
+ 	{
+ 		if (mdp.playing && !mdp.paused)
+@@ -374,6 +381,10 @@ void mdplus_poll()
+ 				{
+ 					mdp.playing = 0;
+ 					mdp.draining = 0;
++					// tell the core, so that the game sees the end of the track (an ACK also clears
++					// pending commands: skip it if one has just arrived, it is served in the next poll)
++					ext_read_status(&track_num, &flags, &fade_sec, &volume);
++					if (!(flags & ~FLAG_LOOP)) ext_send_ack(mdp.current_track, 0);
+ 				}
+ 			}
+ 			else
+@@ -400,6 +411,8 @@ void mdplus_poll()
+ 		if (open_wav(track_num))
+ 		{
+ 			mdp.current_track = track_num;
++			// as in the MegaSD: the CUE file decides if it has REM LOOP / NOLOOP, otherwise the game does
++			mdp.loop = (mdp.tracks[track_num].loop == 2) ? loop_cmd : mdp.tracks[track_num].loop;
+ 			mdp.playing = 1;
+ 			mdp.wr_ptr = 0;
+ 			memset((void *)mdp.ddram, 0, MDP_DDRAM_SIZE);
+diff --git a/user_io.cpp b/user_io.cpp
+index b248d40..4fe0656 100644
+--- a/user_io.cpp
++++ b/user_io.cpp
+@@ -2993,6 +2993,16 @@ void user_io_read_confstr()
+ 
+ 	cfgstr[j++] = 0;
+ 	DisableIO();
++
++	// MCD+: opcion propia del programa (bit 120, libre en los cores); va tras "Audio & Video"
++	static const char opcion[] = "P1O[120],Color Counter,Off,On;";
++	char *sitio = (!strncmp(cfgstr, "MegaCD;", 7) || !strncmp(cfgstr, "MegaDrive;", 10)) ? strstr(cfgstr, "P2,") : NULL;
++	if (sitio && strlen(cfgstr) + sizeof(opcion) < sizeof(cfgstr))
++	{
++		memmove(sitio + sizeof(opcion) - 1, sitio, strlen(sitio) + 1);
++		memcpy(sitio, opcion, sizeof(opcion) - 1);
++		colores_opcion = true;
++	}
+ }
+ 
+ 
+@@ -3208,6 +3218,7 @@ void user_io_poll()
+ 	// this is reduce risk of screenshot occurring while the scaler
+ 	// is being updated and getting a corrupted image.
+ 	add_frame_callback(screenshot_cb);
++	add_frame_callback(colores_cb);
+ 
+ 	if (core_type != CORE_TYPE_8BIT)
+ 	{
+diff --git a/user_io.h b/user_io.h
+index 1cfd66c..996ef18 100644
+--- a/user_io.h
++++ b/user_io.h
+@@ -294,5 +294,6 @@ char user_io_a2_woz_enabled();
+ #define CoreName2 user_io_get_core_name2()
+ 
+ void screenshot_cb(void);
++void colores_cb(void);
+ 
+ #endif // USER_IO_H

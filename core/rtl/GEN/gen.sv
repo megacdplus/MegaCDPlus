@@ -1,0 +1,1394 @@
+// Copyright (c) 2010 Gregory Estrade (greg@torlus.com)
+// Copyright (c) 2018 Sorgelig
+//
+// All rights reserved
+//
+// Redistribution and use in source and synthezised forms, with or without
+// modification, are permitted provided that the following conditions are met:
+//
+// Redistributions of source code must retain the above copyright notice,
+// this list of conditions and the following disclaimer.
+//
+// Redistributions in synthesized form must reproduce the above copyright
+// notice, this list of conditions and the following disclaimer in the
+// documentation and/or other materials provided with the distribution.
+//
+// Neither the name of the author nor the names of other contributors may
+// be used to endorse or promote products derived from this software without
+// specific prior written permission.
+//
+// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
+// THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+// PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE AUTHOR OR CONTRIBUTORS BE
+// LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+// CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+// SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+// INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+// CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+// ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+// POSSIBILITY OF SUCH DAMAGE.
+//
+// Please report bugs to the author, but before you do so, please
+// make sure that this is not a derivative work and that
+// you have the latest version of this file.
+
+module gen #(parameter VRAM128 = 1)
+(
+	input         RESET_N,
+	input         MCLK,
+	
+	output [23:1] VA,
+	input  [15:0] VDI,
+	output [15:0] VDO,
+	output        RNW,
+	output        LDS_N,
+	output        UDS_N,
+	output        AS_N,
+	input         DTACK_N,
+	output        ASEL_N,
+	output        VCLK_CE,
+	output        CE0_N,
+	output        WRL_N,
+	output        WRH_N,
+	output        OE_N,
+	output        RAS2_N,
+	output        ROM_N,
+	output        FDC_N,
+	input         SVP_EN,
+	output reg    SVP_KEY,     // el programa ha escrito "SVP+" en $A1500C (hasta el reinicio)
+	output        SVP_SEL_O,   // $A15000-$A1500F
+	output        DMA_SRC,     // ciclo del VDP
+	input         CART_N,
+	input         CART_LINEAR,	// flat cartridge larger than 4MB: 000000-7FFFFF, hides the Mega-CD
+	input         DISK_N,
+	
+	input   [1:0] LPF_MODE,
+	input         ENABLE_FM,
+	input         ENABLE_PSG,
+
+	input  [15:0] EXT_SL,
+	input  [15:0] EXT_SR,
+	input         EXT_EN,
+
+	output [15:0] DAC_LDATA,
+	output [15:0] DAC_RDATA,
+	output        DAC_CE,
+
+	input         LOADING,
+	input         PAL,
+	input         EXPORT,
+	
+	output        TIME_N,
+	input  [15:0] TIME_DI,
+
+	input         EN_HIFI_PCM,
+	input         LADDER,
+	input         OBJ_LIMIT_HIGH,
+	input   [1:0] TURBO,        // 0 - 7.67MHz, 1 - 9.76MHz, 2 - 11.9MHz, 3 - 13.4MHz
+	input         ZRAM_64K_EN,
+	output        EXT_WRAM_OPEN,
+
+	// Z80 RAM pages 1-7 (external memory)
+	output reg    ZX_REQ,
+	output        ZX_WE,
+	output [15:0] ZX_A,
+	output  [7:0] ZX_DO,
+	input   [7:0] ZX_DI,
+	input         ZX_ACK,
+	input   [1:0] Z80_OC,
+	input         EXT_COLOR_EN,
+	input         VRAM_128K_EN,
+
+	output  [4:0] RED,
+	output  [4:0] GREEN,
+	output  [4:0] BLUE,
+	output        EXT_15BIT_ACTIVE,
+	output        VS,
+	output        HS,
+	output        HBL,
+	output        VBL,
+	output        CE_PIX,
+	output  [3:0] TRAMAS,
+	output [23:0] BLEND_LAYERS,
+	input         CRAM_DOTS,
+	input         BORDER,
+
+	output        INTERLACE,
+	output        FIELD,
+	output  [1:0] RESOLUTION,
+	
+	input         EN_BGA,
+	input         EN_BGB,
+	input         EN_SPR,
+
+	input         J3BUT,
+	input  [11:0] JOY_1,
+	input  [11:0] JOY_2,
+	input  [11:0] JOY_3,
+	input  [11:0] JOY_4,
+	input  [11:0] JOY_5,
+	input   [2:0] MULTITAP,
+
+	input  [24:0] MOUSE,
+	input   [2:0] MOUSE_OPT,
+	
+	input         GUN_OPT,
+	input         GUN_TYPE,
+	input         GUN_SENSOR,
+	input         GUN_A,
+	input         GUN_B,
+	input         GUN_C,
+	input         GUN_START,
+
+	input   [7:0] SERJOYSTICK_IN,
+	output  [7:0] SERJOYSTICK_OUT,
+	input   [1:0] SER_OPT,
+
+	output        RAM_CE_N,
+	input         RAM_RDY,
+
+	output        RFS,
+	input         RFS_RDY,
+
+	input         GG_RESET,
+	input         GG_EN,
+	input [128:0] GG_CODE,
+	output        GG_AVAILABLE,
+
+	output [23:0] DBG_M68K_A,
+	output [23:0] DBG_MBUS_A
+);
+
+reg  BASE_CLKENp, BASE_CLKENn;
+reg reset;
+always @(posedge MCLK) if(BASE_CLKENn) reset <= ~RESET_N | LOADING;
+
+//--------------------------------------------------------------
+// CLOCK ENABLERS
+//--------------------------------------------------------------
+reg  TURBO_CLKENp, TURBO_CLKENn;
+reg  Z80_CLKENp, Z80_CLKENn;
+reg  Z80_T15_CLKENp, Z80_T15_CLKENn;
+reg  Z80_T20_CLKENp, Z80_T20_CLKENn;
+wire Z80_CPU_CLKENp = (Z80_OC == 2'd1) ? Z80_T15_CLKENp : (Z80_OC == 2'd2) ? Z80_T20_CLKENp : Z80_CLKENp;
+wire Z80_CPU_CLKENn = (Z80_OC == 2'd1) ? Z80_T15_CLKENn : (Z80_OC == 2'd2) ? Z80_T20_CLKENn : Z80_CLKENn;
+wire M68K_CLKENp = |TURBO ? TURBO_CLKENp : BASE_CLKENp;
+wire M68K_CLKENn = |TURBO ? TURBO_CLKENn : BASE_CLKENn;
+wire M68K_CLKEN  = M68K_CLKENp;
+
+always @(negedge MCLK) begin
+	reg [3:0] VCLKCNT = 0;
+	reg [3:0] TCLKCNT = 0;
+	reg [3:0] ZCLKCNT = 0;
+	reg [3:0] Z15CNT  = 0;
+	reg [3:0] Z20CNT  = 0;
+
+	if(~RESET_N | LOADING) begin
+		VCLKCNT <= 0;
+		TCLKCNT <= 0;
+		ZCLKCNT = 0;
+		Z15CNT <= 0;
+		Z20CNT <= 0;
+		Z80_CLKENp <= 0;
+		Z80_CLKENn <= 0;
+		Z80_T15_CLKENp <= 0;
+		Z80_T15_CLKENn <= 0;
+		Z80_T20_CLKENp <= 0;
+		Z80_T20_CLKENn <= 0;
+		BASE_CLKENp <= 0;
+		BASE_CLKENn <= 1;
+		TURBO_CLKENp <= 0;
+		TURBO_CLKENn <= 1;
+	end
+	else begin
+		BASE_CLKENp <= 0;
+		VCLKCNT <= VCLKCNT + 1'b1;
+		if (VCLKCNT == 4'd6) begin
+			VCLKCNT <= 0;
+			BASE_CLKENp <= 1;
+		end
+
+		BASE_CLKENn <= 0;
+		if (VCLKCNT == 4'd3) begin
+			BASE_CLKENn <= 1;
+		end
+
+		// Main 68K turbo: MCLK/4 (~13.4 MHz NTSC / ~13.3 MHz PAL, ~1.75x)
+		// Strictly alternating enPhi2/enPhi1, 2 MCLK cycles apart
+		TURBO_CLKENp <= 0;
+		TURBO_CLKENn <= 0;
+		TCLKCNT <= TCLKCNT + 1'b1;
+		case (TURBO)
+			2'd1: begin // 2 clocks every 11 MCLK (5+6): 9.76 MHz
+				if (TCLKCNT >= 4'd10) TCLKCNT <= 0;
+				TURBO_CLKENn <= (TCLKCNT == 4'd2) || (TCLKCNT == 4'd7);
+				TURBO_CLKENp <= (TCLKCNT == 4'd4) || (TCLKCNT == 4'd10);
+			end
+			2'd2: begin // 2 clocks every 9 MCLK (4+5): 11.9 MHz
+				if (TCLKCNT >= 4'd8) TCLKCNT <= 0;
+				TURBO_CLKENn <= (TCLKCNT == 4'd1) || (TCLKCNT == 4'd5);
+				TURBO_CLKENp <= (TCLKCNT == 4'd3) || (TCLKCNT == 4'd8);
+			end
+			default: begin // 13.4 MHz
+				if (TCLKCNT >= 4'd3) TCLKCNT <= 0;
+				TURBO_CLKENn <= (TCLKCNT == 4'd1);
+				TURBO_CLKENp <= (TCLKCNT == 4'd3);
+			end
+		endcase
+		
+		Z80_CLKENn <= 0;
+		ZCLKCNT <= ZCLKCNT + 1'b1;
+		if (ZCLKCNT == 14) begin
+			ZCLKCNT <= 0;
+			Z80_CLKENn <= 1;
+		end
+		
+		Z80_CLKENp <= 0;
+		if (ZCLKCNT == 7) begin
+			Z80_CLKENp <= 1;
+		end
+
+		// Z80 1.5x CPU clock enable: MCLK/10 (~5.37 MHz NTSC / ~5.32 MHz PAL, exact 1.50x)
+		// PSG and YM2612 remain on Z80_CLKENn (MCLK/15) and BASE_CLKENp (MCLK/7)
+		Z80_T15_CLKENn <= 0;
+		Z80_T15_CLKENp <= 0;
+		Z15CNT <= Z15CNT + 1'b1;
+		if (Z15CNT == 4'd9) begin
+			Z15CNT <= 0;
+			Z80_T15_CLKENn <= 1;
+		end
+		else if (Z15CNT == 4'd4) begin
+			Z80_T15_CLKENp <= 1;
+		end
+
+		// Z80 2.0x CPU clock enable: alternating 7 and 8 MCLK (exact avg 7.5 = 2.00x)
+		Z80_T20_CLKENn <= 0;
+		Z80_T20_CLKENp <= 0;
+		Z20CNT <= Z20CNT + 1'b1;
+		if (Z20CNT == 4'd14) begin
+			Z20CNT <= 0;
+			Z80_T20_CLKENn <= 1;
+		end
+		else if (Z20CNT == 4'd7) begin
+			Z80_T20_CLKENn <= 1;
+		end
+		else if (Z20CNT == 4'd3 || Z20CNT == 4'd11) begin
+			Z80_T20_CLKENp <= 1;
+		end
+
+	end
+end
+
+reg [15:1] ram_rst_a;
+always @(posedge MCLK) ram_rst_a <= ram_rst_a + LOADING;
+
+//--------------------------------------------------------------
+// CPU 68000
+//--------------------------------------------------------------
+wire [23:1] M68K_A;
+wire [15:0] M68K_DO;
+wire        M68K_AS_N;
+wire        M68K_UDS_N;
+wire        M68K_LDS_N;
+wire        M68K_RNW;
+wire  [2:0] M68K_FC;
+wire        M68K_BG_N;
+wire        M68K_BR_N;
+wire        M68K_BGACK_N;
+reg			M68K_VPA_N;
+
+
+reg   [2:0] M68K_IPL_N;
+always @(posedge MCLK) begin
+	reg       old_as;
+	reg [1:0] scnt;
+	
+	if(reset) begin
+		M68K_IPL_N <= 3'b111;
+	end
+	else begin
+	if (M68K_CLKEN) begin
+		old_as <= M68K_AS_N;
+		scnt <= scnt + 1'd1;
+		if(~M68K_AS_N) scnt <= 0;
+		if((~old_as & M68K_AS_N) || &scnt) begin
+			if (M68K_VINT) M68K_IPL_N <= 3'b001;
+			else if (M68K_HINT) M68K_IPL_N <= 3'b011;
+			else if (M68K_EXINT) M68K_IPL_N <= 3'b101;
+			else M68K_IPL_N <= 3'b111;
+		end
+	end
+	end
+end
+
+wire M68K_INTACK = &M68K_FC;
+
+assign M68K_BR_N = VBUS_BR_N & Z80_BR_N;
+assign M68K_BGACK_N = VBUS_BGACK_N & Z80_BGACK_N;
+
+fx68k M68K
+(
+	.clk(MCLK),
+	.extReset(reset),
+	.pwrUp(reset),
+	.enPhi1(M68K_CLKENp),
+	.enPhi2(M68K_CLKENn),
+
+	.eRWn(M68K_RNW),
+	.ASn(M68K_AS_N),
+	.UDSn(M68K_UDS_N),
+	.LDSn(M68K_LDS_N),
+
+	.FC0(M68K_FC[0]),
+	.FC1(M68K_FC[1]),
+	.FC2(M68K_FC[2]),
+
+	.BGn(M68K_BG_N),
+	.BRn(M68K_BR_N),
+	.BGACKn(M68K_BGACK_N),
+	.HALTn(1),
+
+	.DTACKn(M68K_MBUS_DTACK_N),
+	.VPAn(~M68K_INTACK),
+	.BERRn(1),
+	.IPL0n(M68K_IPL_N[0]),
+	.IPL1n(M68K_IPL_N[1]),
+	.IPL2n(M68K_IPL_N[2]),
+	.iEdb(genie_data),
+	.oEdb(M68K_DO),
+	.eab(M68K_A)
+);
+
+wire [15:0] genie_data;
+CODES #(.ADDR_WIDTH(24), .DATA_WIDTH(16), .BIG_ENDIAN(1)) codes
+(
+	.clk(MCLK),
+	.reset(GG_RESET),
+	.enable(~GG_EN),
+	.code(GG_CODE),
+	.available(GG_AVAILABLE),
+	.addr_in({M68K_A[23:1], 1'b0}),
+	.data_in(MBUS_DI),
+	.data_out(genie_data)
+);
+
+
+//--------------------------------------------------------------
+// VDP + PSG
+//--------------------------------------------------------------
+reg         VDP_SEL;
+wire [15:0] VDP_DO;
+wire        VDP_DTACK_N;
+
+wire [23:1] VBUS_A;
+wire        VBUS_SEL;
+wire        VBUS_BR_N;
+wire        VBUS_BGACK_N;
+
+wire        M68K_EXINT;
+wire        M68K_HINT;
+wire        M68K_VINT;
+wire        Z80_VINT;
+
+localparam VRAM_ADDR_W = VRAM128 ? 15 : 14;
+
+wire        vram_req;
+wire        vram_we_u = vram_we & ~vram_u_n;
+wire        vram_we_l = vram_we & ~vram_l_n;
+wire        vram_we;
+wire        vram_u_n;
+wire        vram_l_n;
+wire [16:1] vram_a;
+wire [15:0] vram_d;
+wire [15:0] vram_q1, vram_q2;
+
+wire        vram32_req;
+wire [16:1] vram32_a;
+wire [31:0] vram32_q;
+
+dpram #(VRAM_ADDR_W) vram_l1
+(
+	.clock(MCLK),
+	.address_a(vram_a[VRAM_ADDR_W+1:2]),
+	.data_a(vram_d[7:0]),
+	.wren_a(vram_we_l & (vram_ack ^ vram_req) & ~vram_a[1]),
+	.q_a(vram_q1[7:0]),
+
+	.address_b(LOADING ? ram_rst_a[VRAM_ADDR_W:1] : vram32_a[VRAM_ADDR_W+1:2]),
+	.wren_b(LOADING),
+	.q_b(vram32_q[7:0])
+);
+
+dpram #(VRAM_ADDR_W) vram_u1
+(
+	.clock(MCLK),
+	.address_a(vram_a[VRAM_ADDR_W+1:2]),
+	.data_a(vram_d[15:8]),
+	.wren_a(vram_we_u & (vram_ack ^ vram_req) & ~vram_a[1]),
+	.q_a(vram_q1[15:8]),
+
+	.address_b(LOADING ? ram_rst_a[VRAM_ADDR_W:1] : vram32_a[VRAM_ADDR_W+1:2]),
+	.wren_b(LOADING),
+	.q_b(vram32_q[15:8])
+);
+
+dpram #(VRAM_ADDR_W) vram_l2
+(
+	.clock(MCLK),
+	.address_a(vram_a[VRAM_ADDR_W+1:2]),
+	.data_a(vram_d[7:0]),
+	.wren_a(vram_we_l & (vram_ack ^ vram_req) & vram_a[1]),
+	.q_a(vram_q2[7:0]),
+
+	.address_b(LOADING ? ram_rst_a[VRAM_ADDR_W:1] : vram32_a[VRAM_ADDR_W+1:2]),
+	.wren_b(LOADING),
+	.q_b(vram32_q[23:16])
+);
+
+dpram #(VRAM_ADDR_W) vram_u2
+(
+	.clock(MCLK),
+	.address_a(vram_a[VRAM_ADDR_W+1:2]),
+	.data_a(vram_d[15:8]),
+	.wren_a(vram_we_u & (vram_ack ^ vram_req) & vram_a[1]),
+	.q_a(vram_q2[15:8]),
+
+	.address_b(LOADING ? ram_rst_a[VRAM_ADDR_W:1] : vram32_a[VRAM_ADDR_W+1:2]),
+	.wren_b(LOADING),
+	.q_b(vram32_q[31:24])
+);
+
+reg vram_ack;
+always @(posedge MCLK) vram_ack <= vram_req;
+
+reg vram32_ack;
+always @(posedge MCLK) vram32_ack <= vram32_req;
+
+wire VDP_hs, VDP_vs;
+assign HS = ~VDP_hs;
+assign VS = ~VDP_vs;
+
+wire HL;
+
+vdp vdp
+(
+	.RST_n(~reset),
+	.CLK(MCLK),
+
+	.SEL(VDP_SEL),
+	.A({MBUS_A[4:1], 1'b0}),
+	.RNW(MBUS_RNW),
+	.DI(MBUS_DO),
+	.DO(VDP_DO),
+	.DTACK_n(VDP_DTACK_N),
+
+	.VRAM_req(vram_req),
+	.VRAM_ack(vram_ack),
+	.VRAM_we(vram_we),
+	.VRAM_u_n(vram_u_n),
+	.VRAM_l_n(vram_l_n),
+	.VRAM_a(vram_a),
+	.VRAM_d(vram_d),
+	.VRAM_q(vram_a[1] ? vram_q2 : vram_q1),
+
+	.VRAM32_req(vram32_req),
+	.VRAM32_ack(vram32_ack),
+	.VRAM32_a(vram32_a),
+	.VRAM32_q(vram32_q),
+	
+	.EXINT(M68K_EXINT),
+	.HL(HL),
+	
+	.HINT(M68K_HINT),
+	.VINT_TG68(M68K_VINT),
+	.INTACK(M68K_INTACK),
+
+	.VINT_T80(Z80_VINT),
+
+	.VBUS_addr(VBUS_A),
+	.VBUS_data(MBUS_DI),
+	.VBUS_sel(VBUS_SEL),
+	.VBUS_dtack_n(VDP_MBUS_DTACK_N),
+
+	.BG_N(M68K_BG_N),
+	.BR_N(VBUS_BR_N),
+	.BGACK_N(VBUS_BGACK_N),
+
+//	.VRAM_SPEED(1),
+//	.VSCROLL_BUG(0),
+	.BORDER_EN(BORDER),
+	.CRAM_DOTS(CRAM_DOTS),
+	.OBJ_LIMIT_HIGH_EN(OBJ_LIMIT_HIGH),
+	.EXT_COLOR_EN(EXT_COLOR_EN),
+	.VRAM_128K_EN(VRAM128 ? VRAM_128K_EN : 1'b0),
+
+	.FIELD_OUT(FIELD),
+	.INTERLACE(INTERLACE),
+	.RESOLUTION(RESOLUTION),
+	
+	.EN_BGA(EN_BGA),
+	.EN_BGB(EN_BGB),
+	.EN_SPR(EN_SPR),
+
+	.PAL(PAL),
+	.R(RED),
+	.G(GREEN),
+	.B(BLUE),
+	.EXT_15BIT_OUT(EXT_15BIT_ACTIVE),
+	.HS(VDP_hs),
+	.VS(VDP_vs),
+	.CE_PIX(CE_PIX),
+	.HBL(HBL),
+	.VBL(VBL),
+
+	.EXT_WRAM_OPEN(EXT_WRAM_OPEN),
+	.EXT_ZRAM_OPEN(EXT_ZRAM_OPEN),
+	.TRAMAS(TRAMAS),
+	.BLEND_LAYERS(BLEND_LAYERS)
+);
+
+// PSG 0x10-0x17 in VDP space
+wire signed [10:0] PSG_SND;
+jt89 psg
+(
+	.rst(reset),
+	.clk(MCLK),
+	.clk_en(Z80_CLKENn),
+
+	.wr_n(MBUS_RNW | ~VDP_SEL | ~MBUS_A[4] | MBUS_A[3]),
+	.din(MBUS_DO[15:8]),
+
+	.sound(PSG_SND)
+);
+
+
+//--------------------------------------------------------------
+// Gamepads
+//--------------------------------------------------------------
+reg         IO_SEL;
+wire  [7:0] IO_DO;
+wire        IO_DTACK_N;
+
+multitap multitap
+(
+	.RESET(reset),
+	.CLK(MCLK),
+	.CE(BASE_CLKENp),
+
+	.J3BUT(J3BUT),
+
+	.P1_UP(~JOY_1[3]),
+	.P1_DOWN(~JOY_1[2]),
+	.P1_LEFT(~JOY_1[1]),
+	.P1_RIGHT(~JOY_1[0]),
+	.P1_A(~JOY_1[4]),
+	.P1_B(~JOY_1[5]),
+	.P1_C(~JOY_1[6]),
+	.P1_START(~JOY_1[7]),
+	.P1_MODE(~JOY_1[8]),
+	.P1_X(~JOY_1[9]),
+	.P1_Y(~JOY_1[10]),
+	.P1_Z(~JOY_1[11]),
+
+	.P2_UP(~JOY_2[3]),
+	.P2_DOWN(~JOY_2[2]),
+	.P2_LEFT(~JOY_2[1]),
+	.P2_RIGHT(~JOY_2[0]),
+	.P2_A(~JOY_2[4]),
+	.P2_B(~JOY_2[5]),
+	.P2_C(~JOY_2[6]),
+	.P2_START(~JOY_2[7]),
+	.P2_MODE(~JOY_2[8]),
+	.P2_X(~JOY_2[9]),
+	.P2_Y(~JOY_2[10]),
+	.P2_Z(~JOY_2[11]),
+
+	.P3_UP(~JOY_3[3]),
+	.P3_DOWN(~JOY_3[2]),
+	.P3_LEFT(~JOY_3[1]),
+	.P3_RIGHT(~JOY_3[0]),
+	.P3_A(~JOY_3[4]),
+	.P3_B(~JOY_3[5]),
+	.P3_C(~JOY_3[6]),
+	.P3_START(~JOY_3[7]),
+	.P3_MODE(~JOY_3[8]),
+	.P3_X(~JOY_3[9]),
+	.P3_Y(~JOY_3[10]),
+	.P3_Z(~JOY_3[11]),
+
+	.P4_UP(~JOY_4[3]),
+	.P4_DOWN(~JOY_4[2]),
+	.P4_LEFT(~JOY_4[1]),
+	.P4_RIGHT(~JOY_4[0]),
+	.P4_A(~JOY_4[4]),
+	.P4_B(~JOY_4[5]),
+	.P4_C(~JOY_4[6]),
+	.P4_START(~JOY_4[7]),
+	.P4_MODE(~JOY_4[8]),
+	.P4_X(~JOY_4[9]),
+	.P4_Y(~JOY_4[10]),
+	.P4_Z(~JOY_4[11]),
+	
+	.P5_UP(~JOY_5[3]),
+	.P5_DOWN(~JOY_5[2]),
+	.P5_LEFT(~JOY_5[1]),
+	.P5_RIGHT(~JOY_5[0]),
+	.P5_A(~JOY_5[4]),
+	.P5_B(~JOY_5[5]),
+	.P5_C(~JOY_5[6]),
+	.P5_START(~JOY_5[7]),
+	.P5_MODE(~JOY_5[8]),
+	.P5_X(~JOY_5[9]),
+	.P5_Y(~JOY_5[10]),
+	.P5_Z(~JOY_5[11]),
+
+	.DISK(~DISK_N),
+
+	.FOURWAY_EN(MULTITAP == 1),
+	.TEAMPLAYER_EN({MULTITAP == 3,MULTITAP == 2}),
+
+	.MOUSE(MOUSE),
+	.MOUSE_OPT(MOUSE_OPT),
+	
+	.GUN_OPT(GUN_OPT),
+	.GUN_TYPE(GUN_TYPE),
+	.GUN_SENSOR(GUN_SENSOR),
+	.GUN_A(GUN_A),
+	.GUN_B(GUN_B),
+	.GUN_C(GUN_C),
+	.GUN_START(GUN_START),
+
+	.SERJOYSTICK_IN(SERJOYSTICK_IN),
+	.SERJOYSTICK_OUT(SERJOYSTICK_OUT),
+	.SER_OPT(SER_OPT),
+
+	.PAL(PAL),
+	.EXPORT(EXPORT),
+
+	.SEL(IO_SEL),
+	.A(MBUS_A[4:1]),
+	.RNW(MBUS_RNW),
+	.DI(MBUS_DO[7:0]),
+	.DO(IO_DO),
+	.DTACK_N(IO_DTACK_N),
+	.HL(HL)
+);
+
+//-----------------------------------------------------------------------
+// MBUS Handling
+//-----------------------------------------------------------------------
+reg         M68K_MBUS_DTACK_N;
+reg         Z80_MBUS_DTACK_N;
+reg         VDP_MBUS_DTACK_N;
+
+reg  [15:0] M68K_MBUS_D;
+reg   [7:0] Z80_MBUS_D;
+reg  [15:0] VDP_MBUS_D;
+
+reg  [23:1] MBUS_A;
+reg  [15:0] MBUS_DO;
+
+reg         MBUS_RNW;
+reg         MBUS_UDS_N;
+reg         MBUS_LDS_N;
+wire [15:0] MBUS_DI;
+reg         MBUS_ASEL_N;
+
+reg  [15:0] NO_DATA;
+
+reg         ROM_SEL;
+reg         RAM_SEL;
+reg         FDC_SEL;
+reg         SVP_SEL;
+reg         TIME_SEL;
+
+reg   [3:0] mstate;
+reg   [1:0] msrc;
+
+localparam	MSRC_NONE = 0,
+				MSRC_M68K = 1,
+				MSRC_Z80  = 2,
+				MSRC_VDP  = 3;
+
+localparam 	MBUS_IDLE         = 0,
+				MBUS_SELECT       = 1,
+				MBUS_RAM_WAIT     = 2,
+				MBUS_RAM_READ     = 3,
+				MBUS_RAM_WRITE    = 4,
+				MBUS_ROM_READ     = 5,
+				MBUS_VDP_READ     = 6,
+				MBUS_IO_READ      = 7,
+				MBUS_JCRT_READ    = 8,
+				MBUS_ZBUS_READ    = 9,
+				MBUS_FDC_READ     = 10,
+				MBUS_TIME_READ    = 11,
+				MBUS_NOT_USED     = 12,
+				MBUS_REFRESH      = 13,
+				MBUS_FINISH       = 14; 
+
+always @(posedge MCLK) begin
+	reg [8:0] refresh_timer;
+	reg rfs_pend;
+	reg svp_k1;
+	
+	if (reset) begin
+		M68K_MBUS_DTACK_N <= 1;
+		Z80_MBUS_DTACK_N  <= 1;
+		VDP_MBUS_DTACK_N  <= 1;
+		MBUS_UDS_N <= 1;
+		MBUS_LDS_N <= 1;
+		MBUS_RNW <= 1;
+		ROM_SEL <= 0;
+		RAM_SEL <= 0;
+		VDP_SEL <= 0;
+		IO_SEL <= 0;
+		CTRL_SEL <= 0;
+		ZBUS_SEL <= 0;
+		FDC_SEL <= 0;
+		SVP_SEL <= 0;
+		SVP_KEY <= 0;
+		svp_k1  <= 0;
+		mstate <= MBUS_IDLE;
+		NO_DATA <= 'h4E71;
+		TIME_SEL <= 0;
+
+		RFS <= 0;
+		//DBG_HOOK <= '0;
+		//rfs_pend <= 0;
+	end
+	else begin
+		/*
+		refresh_timer <= refresh_timer + 1'd1;
+		if (refresh_timer == 'h17F) begin
+			refresh_timer <= 0;
+			rfs_pend <= 1;
+		end
+		*/
+
+		case(mstate)
+		MBUS_IDLE:
+			begin
+				msrc <= MSRC_NONE;
+				/*if (rfs_pend) begin
+					rfs_pend <= 0;
+					RFS <= 1;
+					mstate <= MBUS_REFRESH;
+				end
+				else*/ if (!M68K_AS_N && (!M68K_LDS_N || !M68K_UDS_N) && M68K_MBUS_DTACK_N) begin
+					msrc <= MSRC_M68K;
+					MBUS_A <= M68K_A[23:1];
+					MBUS_DO <= M68K_DO;
+					MBUS_UDS_N <= M68K_UDS_N;
+					MBUS_LDS_N <= M68K_LDS_N;
+					MBUS_RNW <= M68K_RNW;
+					MBUS_ASEL_N <= M68K_A[23];
+					
+					//NO DEVICE (usually lockup on real HW)
+					mstate <= MBUS_NOT_USED;
+					
+					//ROM: 000000-7FFFFF
+					if (!M68K_A[23]) begin
+						ROM_SEL <= 1;
+						mstate <= MBUS_ROM_READ;
+					end
+						
+					//ZBUS: A00000-A07FFF (A08000-A0FFFF)
+					else if (M68K_A[23:16] == 'hA0) begin
+						ZBUS_SEL <= 1;
+						mstate <= MBUS_ZBUS_READ;
+					end
+	
+					//I/O: A10000-A1001F (+mirrors)
+					else if (M68K_A[23:5] == {16'hA100, 3'b000}) begin
+						// Turbo: wait until gen_io (7.67MHz enable) drops the previous DTACK
+						if (|TURBO && !IO_DTACK_N) mstate <= MBUS_IDLE;
+						else begin
+							IO_SEL <= 1;
+							mstate <= MBUS_IO_READ;
+						end
+					end
+	
+					//CTRL: A11100, A11200
+					else if (M68K_A[23:12] == 12'hA11 && !M68K_A[7:1]) begin
+						CTRL_SEL <= 1;
+						M68K_MBUS_DTACK_N <= 0;
+						mstate <= MBUS_FINISH;
+					end
+	
+					//FDC A120XX
+					else if (M68K_A[23:8] == 'hA120) begin
+						FDC_SEL <= 1;
+						mstate <= MBUS_FDC_READ;
+					end
+	
+					//Llave del SVP: "SV" en A1500C y "P+" en A1500E, para cualquier cartucho o CD
+					if (!M68K_RNW && !M68K_LDS_N && !M68K_UDS_N && M68K_A[23:2] == 22'h285403) begin
+						svp_k1 <= !M68K_A[1] && (M68K_DO == 16'h5356);
+						if (M68K_A[1] && svp_k1 && (M68K_DO == 16'h502B)) SVP_KEY <= 1;
+					end
+
+					//SVP A15000-A1500F (solo con SVP)
+					else if (SVP_EN && M68K_A[23:4] == 20'hA1500) begin
+						SVP_SEL <= 1;
+						mstate <= MBUS_FDC_READ;
+					end
+	
+					// Cart specific register A130XX
+					else if (M68K_A[23:8] == 'hA130) begin
+						TIME_SEL <= 1;
+						mstate <= MBUS_TIME_READ;
+					end
+	
+					//VDP: C00000-C0001F (+mirrors)
+					else if (M68K_A[23:21] == 3'b110 && !M68K_A[18:16] && !M68K_A[7:5]) begin
+						VDP_SEL <= 1;
+						mstate <= MBUS_VDP_READ;
+					end
+	
+					//RAM: E00000-FFFFFF
+					else if (&M68K_A[23:21]) begin
+						RAM_SEL <= 1;
+						mstate <= MBUS_RAM_WAIT;
+					end
+				end
+				else if (VBUS_SEL && VDP_MBUS_DTACK_N && DTACK_N) begin // DTACK_N: previous external cycle fully released (fast DMA)
+					msrc <= MSRC_VDP;
+					MBUS_A <= VBUS_A;
+					MBUS_DO <= 0;
+					MBUS_UDS_N <= 0;
+					MBUS_LDS_N <= 0;
+					MBUS_RNW <= 1;
+					MBUS_ASEL_N <= VBUS_A[23];
+					
+					//NO DEVICE (usually lockup on real HW)
+					mstate <= MBUS_NOT_USED;
+					
+					//ROM: 000000-7FFFFF
+					if (!VBUS_A[23]) begin
+						ROM_SEL <= 1;
+						mstate <= MBUS_ROM_READ;
+					end
+
+					//RAM: E00000-FFFFFF
+					else if (&VBUS_A[23:21]) begin
+						RAM_SEL <= 1;
+						mstate <= MBUS_RAM_WAIT;
+					end
+				end
+				else if (Z80_IO && !Z80_ZBUS && Z80_MBUS_DTACK_N && !Z80_BGACK_N && Z80_BR_N) begin
+					msrc <= MSRC_Z80;
+					MBUS_A <= Z80_A[15] ? {BAR[23:15],Z80_A[14:1]} : {16'hC000, Z80_A[7:1]};
+					MBUS_DO <= {Z80_DO,Z80_DO};
+					MBUS_UDS_N <= Z80_A[0];
+					MBUS_LDS_N <= ~Z80_A[0];
+					MBUS_RNW <= Z80_WR_N;
+					MBUS_ASEL_N <= Z80_A[15] ? BAR[23] : 1'b1;
+					
+					//NO DEVICE (usually lockup on real HW)
+					mstate <= MBUS_NOT_USED;
+					
+					//ROM: 000000-7FFFFF
+					if (!BAR[23] && Z80_A[15]) begin
+						ROM_SEL <= 1;
+						mstate <= MBUS_ROM_READ;
+					end
+	
+					//VDP: C00000-C0001F (+mirrors)
+					else if (!Z80_A[7:5] && !Z80_A[15]) begin
+						VDP_SEL <= 1;
+						mstate <= MBUS_VDP_READ;
+					end
+	
+					//RAM: E00000-FFFFFF
+					else if (&BAR[23:21]) begin
+						RAM_SEL <= 1;
+						mstate <= MBUS_RAM_WAIT;
+					end
+				end
+			end
+
+		MBUS_ZBUS_READ:
+			if (!MBUS_ZBUS_DTACK_N) begin
+				M68K_MBUS_DTACK_N <= ~(msrc == MSRC_M68K);
+				VDP_MBUS_DTACK_N <= ~(msrc == MSRC_VDP);
+				mstate <= MBUS_FINISH;
+			end
+
+		MBUS_RAM_WAIT:
+			begin
+				if (!RAM_RDY) begin
+					mstate <= MBUS_RNW ? MBUS_RAM_READ : MBUS_RAM_WRITE;
+				end
+			end
+			
+		MBUS_RAM_READ:
+			begin
+				if (RAM_RDY) begin
+					M68K_MBUS_DTACK_N <= ~(msrc == MSRC_M68K);
+					VDP_MBUS_DTACK_N <= ~(msrc == MSRC_VDP);
+					Z80_MBUS_DTACK_N <= ~(msrc == MSRC_Z80);
+					mstate <= MBUS_FINISH;
+				end
+			end
+
+		MBUS_RAM_WRITE:
+			begin
+				M68K_MBUS_DTACK_N <= ~(msrc == MSRC_M68K);
+				VDP_MBUS_DTACK_N <= ~(msrc == MSRC_VDP);
+				Z80_MBUS_DTACK_N <= ~(msrc == MSRC_Z80);
+				mstate <= MBUS_FINISH;
+			end
+			
+		MBUS_ROM_READ:
+			if (!DTACK_N) begin
+				M68K_MBUS_DTACK_N <= ~(msrc == MSRC_M68K);
+				VDP_MBUS_DTACK_N <= ~(msrc == MSRC_VDP);
+				Z80_MBUS_DTACK_N <= ~(msrc == MSRC_Z80);
+				mstate <= MBUS_FINISH;
+			end
+			
+		MBUS_VDP_READ:
+			if (!VDP_DTACK_N) begin
+				M68K_MBUS_DTACK_N <= ~(msrc == MSRC_M68K);
+				Z80_MBUS_DTACK_N <= ~(msrc == MSRC_Z80);
+				mstate <= MBUS_FINISH;
+			end
+
+		MBUS_IO_READ:
+			if (!IO_DTACK_N) begin
+				M68K_MBUS_DTACK_N <= ~(msrc == MSRC_M68K);
+				Z80_MBUS_DTACK_N <= ~(msrc == MSRC_Z80);
+				mstate <= MBUS_FINISH;
+			end
+			
+		MBUS_FDC_READ:
+			if (!DTACK_N) begin
+				M68K_MBUS_DTACK_N <= ~(msrc == MSRC_M68K);
+				VDP_MBUS_DTACK_N <= ~(msrc == MSRC_VDP);
+				Z80_MBUS_DTACK_N <= ~(msrc == MSRC_Z80);
+				mstate <= MBUS_FINISH;
+			end
+			
+		MBUS_TIME_READ:
+			begin
+				mstate <= MBUS_NOT_USED;
+			end
+
+		MBUS_NOT_USED:
+			begin
+				M68K_MBUS_DTACK_N <= ~(msrc == MSRC_M68K);
+				VDP_MBUS_DTACK_N <= ~(msrc == MSRC_VDP);
+				Z80_MBUS_DTACK_N <= ~(msrc == MSRC_Z80);
+				mstate <= MBUS_FINISH;
+			end
+			
+		MBUS_REFRESH:
+			begin
+				if (!RFS_RDY) begin
+					RFS <= 0;
+					mstate <= MBUS_IDLE;
+				end
+			end
+			
+		MBUS_FINISH:
+			begin
+				if ((M68K_AS_N && !M68K_MBUS_DTACK_N && msrc == MSRC_M68K) ||
+					 (!Z80_IO && !Z80_MBUS_DTACK_N && msrc == MSRC_Z80) ||
+					 (!VBUS_SEL && !VDP_MBUS_DTACK_N && msrc == MSRC_VDP)) begin
+					M68K_MBUS_DTACK_N <= 1;
+					VDP_MBUS_DTACK_N <= 1;
+					Z80_MBUS_DTACK_N <= 1;
+					MBUS_UDS_N <= 1;
+					MBUS_LDS_N <= 1;
+					MBUS_RNW <= 1;
+					MBUS_ASEL_N <= 1;
+					ROM_SEL <= 0;
+					RAM_SEL <= 0;
+					VDP_SEL <= 0;
+					ZBUS_SEL <= 0;
+					CTRL_SEL <= 0;
+					IO_SEL <= 0;
+					FDC_SEL <= 0;
+					SVP_SEL <= 0;
+					TIME_SEL <= 0;
+					mstate <= MBUS_IDLE;
+					if (msrc == MSRC_M68K) begin
+						NO_DATA <= MBUS_DI;
+					end
+				end
+			end
+		endcase;
+	end
+end
+
+assign MBUS_DI = ROM_SEL ? VDI :
+					  RAM_SEL ? VDI :
+					  VDP_SEL ? (MBUS_A[4:2] == 1 ? {NO_DATA[15:10],VDP_DO[9:0]} : VDP_DO) :
+					  ZBUS_SEL ? {MBUS_ZBUS_D, MBUS_ZBUS_D} :
+					  CTRL_SEL ? CTRL_DO :
+					  IO_SEL ? {IO_DO, IO_DO} :
+					  (FDC_SEL | SVP_SEL) ? VDI :
+					  TIME_SEL ? TIME_DI :
+					  NO_DATA;
+
+assign VA = MBUS_A;
+assign VDO = MBUS_DO;
+assign RNW = MBUS_RNW;
+assign LDS_N = MBUS_LDS_N;
+assign UDS_N = MBUS_UDS_N;
+assign AS_N = M68K_AS_N;
+assign ASEL_N = MBUS_ASEL_N;										//000000-7FFFFF 68K/VDP/Z80
+assign VCLK_CE = BASE_CLKENn;
+assign TIME_N = ~TIME_SEL;
+
+assign CE0_N =  CART_LINEAR ? MBUS_A[23] : ~(MBUS_A[23:22] == {1'b0, CART_N});		//000000-3FFFFF /CART=0 or 400000-7FFFFF /CART=1
+assign ROM_N =  CART_LINEAR | ~(MBUS_A[23:21] == {1'b0,~CART_N,1'b0});	//400000-5FFFFF /CART=0 or 000000-1FFFFF /CART=1
+assign RAS2_N = CART_LINEAR | ~(MBUS_A[23:21] == {1'b0,~CART_N,1'b1});	//600000-7FFFFF /CART=0 or 200000-3FFFFF /CART=1 (pulse in real)
+assign FDC_N =  ~(MBUS_A[23:8] == 16'hA120);					//A12000-A120FF 
+
+assign SVP_SEL_O = SVP_SEL;
+assign DMA_SRC = (msrc == MSRC_VDP);
+
+assign RAM_CE_N = ~RAM_SEL;
+
+assign WRL_N = MBUS_RNW | MBUS_LDS_N;
+assign WRH_N = MBUS_RNW | MBUS_UDS_N;
+assign OE_N = ~MBUS_RNW;
+
+assign DBG_MBUS_A = {MBUS_A,1'b0};
+assign DBG_M68K_A = {M68K_A,1'b0};
+
+
+//--------------------------------------------------------------
+// CPU Z80
+//--------------------------------------------------------------
+reg         Z80_RESET_N;
+reg         Z80_BUSRQ_N;
+wire        Z80_BUSAK_N;
+wire        Z80_MREQ_N;
+wire        Z80_RFSH_N;
+reg         Z80_WAIT_N;
+wire        Z80_RD_N;
+wire        Z80_WR_N;
+wire [15:0] Z80_A;
+wire  [7:0] Z80_DO;
+wire        Z80_IO = ~Z80_MREQ_N & (~Z80_RD_N | ~Z80_WR_N);
+wire        Z80_IO_PRE = ~Z80_MREQ_N & Z80_RFSH_N;
+
+//T80s #(.T2Write(1)) Z80
+T80pa Z80
+(
+	.RESET_n(Z80_RESET_N),
+	.CLK(MCLK),
+	.CEN_p(Z80_CPU_CLKENp),
+	.CEN_n(Z80_CPU_CLKENn),
+//	.CEN(Z80_CLKENn),
+	.BUSRQ_n(Z80_BUSRQ_N),
+	.BUSAK_n(Z80_BUSAK_N),
+	.RFSH_n(Z80_RFSH_N),
+	.WAIT_n(~Z80_MBUS_DTACK_N | ~Z80_ZBUS_DTACK_N | ~Z80_IO_PRE),//Z80_WAIT_N
+	.INT_n(~Z80_VINT),
+	.MREQ_n(Z80_MREQ_N),
+	.RD_n(Z80_RD_N),
+	.WR_n(Z80_WR_N),
+	.A(Z80_A),
+	.DI(!Z80_ZBUS_DTACK_N ? Z80_ZBUS_D : (Z80_A[0] ? MBUS_DI[7:0] : MBUS_DI[15:8])),
+	.DO(Z80_DO)
+);
+
+always @(posedge MCLK) begin
+	if (reset) begin
+		Z80_WAIT_N <= 1;
+	end
+	else begin
+		if (Z80_WAIT_N && !Z80_MREQ_N && Z80_RFSH_N && !Z80_ZBUS && Z80_MBUS_DTACK_N)
+			Z80_WAIT_N <= 0;
+		else if (!Z80_WAIT_N && !Z80_MBUS_DTACK_N && M68K_CLKENp)
+			Z80_WAIT_N <= 1;
+	end
+end
+
+wire        CTRL_F  = (MBUS_A[11:8] == 1) ? Z80_BUSAK_N : (MBUS_A[11:8] == 2) ? Z80_RESET_N : NO_DATA[8];
+wire [15:0] CTRL_DO = {NO_DATA[15:9], CTRL_F, NO_DATA[7:0]};
+reg         CTRL_SEL;
+always @(posedge MCLK) begin
+	if (reset) begin
+		Z80_BUSRQ_N <= 1;
+		Z80_RESET_N <= 0;
+	end
+	else if(CTRL_SEL & ~MBUS_RNW & ~MBUS_UDS_N) begin
+		if (MBUS_A[11:8] == 1) Z80_BUSRQ_N <= ~MBUS_DO[8];
+		if (MBUS_A[11:8] == 2) Z80_RESET_N <=  MBUS_DO[8];
+	end
+end
+
+//-----------------------------------------------------------------------
+// ZBUS Handling
+//-----------------------------------------------------------------------
+// Z80:   0000-7EFF
+// 68000: A00000-A07FFF (A08000-A0FFFF)
+
+wire       Z80_ZBUS  = ~Z80_A[15] && ~&Z80_A[14:8];
+
+reg        ZBUS_SEL;
+reg [14:0] ZBUS_A;
+reg        ZBUS_WE;
+reg  [7:0] ZBUS_DO;
+wire [7:0] ZBUS_DI = ZX_SEL ? ZX_DI : ZRAM_SEL ? ZRAM_DO : (FM_SEL ? FM_DO : 8'hFF);
+
+reg  [7:0] MBUS_ZBUS_D;
+reg  [7:0] Z80_ZBUS_D;
+
+reg        MBUS_ZBUS_DTACK_N;
+reg        Z80_ZBUS_DTACK_N;
+
+reg        Z80_BR_N;
+reg        Z80_BGACK_N;
+
+wire       Z80_ZBUS_SEL = Z80_ZBUS & Z80_IO;
+wire       ZBUS_FREE = ~Z80_BUSRQ_N & Z80_RESET_N;
+
+wire       Z80_MBUS_SEL = Z80_IO & ~Z80_ZBUS;
+
+// RAM 0000-1FFF (2000-3FFF)
+wire ZRAM_SEL = ~ZBUS_A[14];
+
+wire  [7:0] ZRAM_DO;
+dpram #(13) ramZ80
+(
+	.clock(MCLK),
+	.address_a(ZBUS_A[12:0]),
+	.data_a(ZBUS_DO),
+	.wren_a(ZBUS_WE & ZRAM_SEL & ~ZX_SEL),
+	.q_a(ZRAM_DO)
+);
+
+// 64KB Z80 RAM (opened with $9FA5+$9D01): $2000-$3FFF shows one of eight 8KB pages,
+// chosen by a write to $61xx from either CPU. Page 0 is the original RAM; pages 1-7 are external.
+wire       EXT_ZRAM_OPEN;
+reg  [2:0] ZRAM_PAGE;
+reg        ZX_WR;
+wire       ZRAM_EXT = ZRAM_64K_EN & EXT_ZRAM_OPEN;
+wire       ZX_SEL   = ZRAM_EXT & ZRAM_SEL & ZBUS_A[13] & |ZRAM_PAGE;
+assign     ZX_A     = {ZRAM_PAGE, ZBUS_A[12:0]};
+assign     ZX_DO    = ZBUS_DO;
+assign     ZX_WE    = ZX_WR;
+
+always @(posedge MCLK) begin
+	if (reset | ~ZRAM_EXT) ZRAM_PAGE <= 3'd1;
+	else if (ZBUS_WE && ZBUS_A[14:8] == 7'h61) ZRAM_PAGE <= ZBUS_DO[2:0];
+end
+
+always @(posedge MCLK) begin
+	reg [1:0] zstate;
+	reg [1:0] zsrc;
+	reg Z80_BGACK_DIS;
+
+	localparam 	ZSRC_MBUS = 0,
+					ZSRC_Z80  = 1;
+
+	localparam	ZBUS_IDLE   = 0,
+					ZBUS_READ   = 1,
+					ZBUS_FINISH = 2;
+
+	ZBUS_WE <= 0;
+	
+	if (reset) begin
+		MBUS_ZBUS_DTACK_N <= 1;
+		Z80_ZBUS_DTACK_N  <= 1;
+		ZX_REQ <= 0;
+		zstate <= ZBUS_IDLE;
+	end
+	else begin
+		if (~ZBUS_SEL)     MBUS_ZBUS_DTACK_N <= 1;
+		if (~Z80_ZBUS_SEL) Z80_ZBUS_DTACK_N  <= 1;
+
+		case (zstate)
+		ZBUS_IDLE:
+			if (ZBUS_SEL & MBUS_ZBUS_DTACK_N) begin
+				ZBUS_A <= {MBUS_A[14:1], MBUS_UDS_N};
+				ZBUS_DO <= (~MBUS_UDS_N) ? MBUS_DO[15:8] : MBUS_DO[7:0];
+				ZBUS_WE <= ~MBUS_RNW & ZBUS_FREE;
+				ZX_WR <= ~MBUS_RNW & ZBUS_FREE;
+				zsrc <= ZSRC_MBUS;
+				zstate <= ZBUS_READ;
+			end
+			else if (Z80_ZBUS_SEL & Z80_ZBUS_DTACK_N) begin
+				ZBUS_A <= Z80_A[14:0];
+				ZBUS_DO <= Z80_DO;
+				ZBUS_WE <= ~Z80_WR_N;
+				ZX_WR <= ~Z80_WR_N;
+				zsrc <= ZSRC_Z80;
+				zstate <= ZBUS_READ;
+			end
+
+		ZBUS_READ:
+			if (ZX_SEL) begin
+				// ack is dropped by the memory side only after the request goes low
+				if (~ZX_REQ) ZX_REQ <= ~ZX_ACK;
+				else if (ZX_ACK) begin
+					ZX_REQ <= 0;
+					zstate <= ZBUS_FINISH;
+				end
+			end
+			else zstate <= ZBUS_FINISH;
+
+		ZBUS_FINISH:
+			begin
+				case(zsrc)
+				ZSRC_MBUS:
+					begin
+						// bus not granted: open bus (last word fetched by the 68000), as in real hardware
+						MBUS_ZBUS_D <= ZBUS_FREE ? ZBUS_DI : (MBUS_UDS_N ? NO_DATA[7:0] : NO_DATA[15:8]);
+						MBUS_ZBUS_DTACK_N <= 0;
+					end
+
+				ZSRC_Z80:
+					begin
+						Z80_ZBUS_D <= ZBUS_DI;
+						Z80_ZBUS_DTACK_N <= 0;
+					end
+				endcase
+				zstate <= ZBUS_IDLE;
+			end
+		endcase
+		
+		
+		if (Z80_MBUS_SEL && Z80_BR_N && Z80_BGACK_N && VBUS_BR_N && VBUS_BGACK_N && M68K_CLKENp) begin
+			Z80_BR_N <= 0;
+		end
+		else if (!Z80_BR_N && !M68K_BG_N && VBUS_BR_N && VBUS_BGACK_N && M68K_AS_N && M68K_CLKENn) begin
+			Z80_BGACK_N <= 0;
+		end
+		else if (!Z80_BGACK_N && !Z80_BR_N && !M68K_BG_N && M68K_CLKENp) begin
+			Z80_BR_N <= 1;
+		end
+		else if (!Z80_BGACK_DIS && !Z80_BGACK_N && Z80_BR_N && !Z80_MBUS_SEL && M68K_CLKENn) begin
+			Z80_BGACK_DIS <= 1;
+		end
+		else if (!Z80_BGACK_N && Z80_BGACK_DIS && M68K_CLKENn) begin
+			Z80_BGACK_N <= 1;
+			Z80_BGACK_DIS <= 0;
+		end
+	end
+end
+
+
+//-----------------------------------------------------------------------
+// Z80 BANK REGISTER
+//-----------------------------------------------------------------------
+// 6000-60FF
+
+wire BANK_SEL = ZBUS_A[14:8] == 7'h60;
+reg [23:15] BAR;
+
+always @(posedge MCLK) begin
+	if (reset) BAR <= 0;
+	else if (BANK_SEL & ZBUS_WE) BAR <= {ZBUS_DO[0], BAR[23:16]};
+end
+
+
+//--------------------------------------------------------------
+// YM2612
+//--------------------------------------------------------------
+// 4000-4003 (4000-5FFF)
+
+wire        FM_SEL = ZBUS_A[14:13] == 2'b10;
+wire  [7:0] FM_DO;
+wire signed [15:0] FM_right;
+wire signed [15:0] FM_left;
+wire signed [15:0] FM_LPF_right;
+wire signed [15:0] FM_LPF_left;
+wire signed [15:0] SL;
+wire signed [15:0] SR;
+
+jt12 fm
+(
+	.rst(~Z80_RESET_N),
+	.clk(MCLK),
+	.cen(BASE_CLKENp),
+
+	.cs_n(0),
+	.addr(ZBUS_A[1:0]),
+	.wr_n(~(FM_SEL & ZBUS_WE)),
+	.din(ZBUS_DO),
+	.dout(FM_DO),
+	.en_hifi_pcm( EN_HIFI_PCM ),
+	.ladder(LADDER),
+	.snd_left(FM_left),
+	.snd_right(FM_right)
+);
+
+wire signed [15:0] fm_adjust_l = (FM_left << 4) + (FM_left << 2) + (FM_left << 1) + (FM_left >>> 2);
+wire signed [15:0] fm_adjust_r = (FM_right << 4) + (FM_right << 2) + (FM_right << 1) + (FM_right >>> 2);
+
+genesis_fm_lpf fm_lpf_l
+(
+	.clk(MCLK),
+	.reset(reset),
+	.in(fm_adjust_l),
+	.out(FM_LPF_left)
+);
+
+genesis_fm_lpf fm_lpf_r
+(
+	.clk(MCLK),
+	.reset(reset),
+	.in(fm_adjust_r),
+	.out(FM_LPF_right)
+);
+
+wire signed [15:0] fm_select_l = ((LPF_MODE == 2'b01) ? FM_LPF_left : fm_adjust_l);
+wire signed [15:0] fm_select_r = ((LPF_MODE == 2'b01) ? FM_LPF_right : fm_adjust_r);
+
+wire signed [10:0] psg_adjust = PSG_SND - (PSG_SND >>> 5);
+
+jt12_genmix genmix
+(
+	.rst(reset),
+	.clk(MCLK),
+	.fm_left(fm_select_l),
+	.fm_right(fm_select_r),
+	.psg_snd(psg_adjust),
+	.fm_en(ENABLE_FM),
+	.psg_en(ENABLE_PSG),
+	.snd_left(SL),
+	.snd_right(SR)
+);
+
+reg [15:0] mix_l, mix_r;
+always @(posedge MCLK) begin
+	reg [15:0] mcd_l, mcd_r;
+	
+	if(EXT_EN) begin
+		mix_l <= {SL[15],SL[15:1]} + {EXT_SL[15],EXT_SL[15:1]};
+		mix_r <= {SR[15],SR[15:1]} + {EXT_SR[15],EXT_SR[15:1]};
+	end
+	else begin
+		mix_l <= SL;
+		mix_r <= SR;
+	end
+end
+
+genesis_lpf lpf_right
+(
+	.clk(MCLK),
+	.reset(reset),
+	.lpf_mode(LPF_MODE[1:0]),
+	.in(mix_r),
+	.out(DAC_RDATA),
+	.ce_out(DAC_CE)
+);
+
+genesis_lpf lpf_left
+(
+	.clk(MCLK),
+	.reset(reset),
+	.lpf_mode(LPF_MODE[1:0]),
+	.in(mix_l),
+	.out(DAC_LDATA),
+	.ce_out()
+);
+
+endmodule

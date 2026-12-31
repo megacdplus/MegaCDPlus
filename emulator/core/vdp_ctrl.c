@@ -1,0 +1,4323 @@
+/***************************************************************************************
+ *  Genesis Plus
+ *  Video Display Processor (68k & Z80 CPU interface)
+ *
+ *  Support for SG-1000 (TMS99xx & 315-5066), Master System (315-5124 & 315-5246), Game Gear & Mega Drive VDP
+ *
+ *  Copyright (C) 1998-2003  Charles Mac Donald (original code)
+ *  Copyright (C) 2007-2026  Eke-Eke (Genesis Plus GX)
+ *
+ *  Redistribution and use of this code or any derivative works are permitted
+ *  provided that the following conditions are met:
+ *
+ *   - Redistributions may not be sold, nor may they be used in a commercial
+ *     product or activity.
+ *
+ *   - Redistributions that are modified from the original source must include the
+ *     complete source code, including the source code for all components used by a
+ *     binary built from the modified sources. However, as a special exception, the
+ *     source code distributed need not include anything that is normally distributed
+ *     (in either source or binary form) with the major components (compiler, kernel,
+ *     and so on) of the operating system on which the executable runs, unless that
+ *     component itself accompanies the executable.
+ *
+ *   - Redistributions must reproduce the above copyright notice, this list of
+ *     conditions and the following disclaimer in the documentation and/or other
+ *     materials provided with the distribution.
+ *
+ *  THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+ *  AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ *  IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ *  ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE
+ *  LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+ *  CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+ *  SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+ *  INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+ *  CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ *  ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+ *  POSSIBILITY OF SUCH DAMAGE.
+ *
+ ****************************************************************************************/
+
+#include "shared.h"
+#include "hvc.h"
+
+extern int svp_dma_fin, svp_dma_rapida;
+
+/* Mark a pattern as modified */
+#define MARK_BG_DIRTY(addr)                         \
+{                                                   \
+  name = (addr >> 5) & 0xFFF;                       \
+  if (bg_name_dirty[name] == 0)                     \
+  {                                                 \
+    bg_name_list[bg_list_index++] = name;           \
+  }                                                 \
+  bg_name_dirty[name] |= (1 << ((addr >> 2) & 7));  \
+}
+
+/* VINT timings */
+#define VINT_H32_MCYCLE (770)
+#define VINT_H40_MCYCLE (788)
+
+/* HBLANK flag timings */
+#define HBLANK_H32_START_MCYCLE (280)
+#define HBLANK_H32_END_MCYCLE   (860)
+#define HBLANK_H40_START_MCYCLE (228)
+#define HBLANK_H40_END_MCYCLE   (872)
+
+/* VDP context */
+uint8 ALIGNED_(4) sat[0x800];     /* Internal copy of sprite attribute table */
+uint8 ALIGNED_(4) vram[0x20000];  /* Video RAM (64K x 8-bit, 2nd bank only used with 128K VRAM extension) */
+uint8 ALIGNED_(4) cram[0x80];     /* On-chip color RAM (64 x 9-bit) */
+uint8 ALIGNED_(4) vsram[0x80];    /* On-chip vertical scroll RAM (40 x 11-bit) */
+uint8 reg[0x20];                  /* Internal VDP registers (23 x 8-bit) */
+uint8 hint_pending;               /* 0= Line interrupt is pending */
+uint8 vint_pending;               /* 1= Frame interrupt is pending */
+uint16 status;                    /* VDP status flags */
+uint32 dma_length;                /* DMA remaining length */
+uint32 dma_endCycles;             /* DMA end cycle */
+uint8 dma_type;                   /* DMA mode */
+
+/* Global variables */
+uint32 ntab;                      /* Name table A base address */
+uint32 ntbb;                      /* Name table B base address */
+uint32 ntwb;                      /* Name table W base address */
+uint32 satb;                      /* Sprite attribute table base address */
+uint32 hscb;                      /* Horizontal scroll table base address */
+uint8 bg_name_dirty[0x1000];       /* 1= This pattern is dirty */
+uint16 bg_name_list[0x1000];       /* List of modified pattern indices */
+uint16 bg_list_index;             /* # of modified patterns in list */
+uint8 hscroll_mask;               /* Horizontal Scrolling line mask */
+uint8 playfield_shift;            /* Width of planes A, B (in bits) */
+uint8 playfield_col_mask;         /* Playfield column mask */
+uint16 playfield_row_mask;        /* Playfield row mask */
+uint16 vscroll;                   /* Latched vertical scroll value */
+uint8 odd_frame;                  /* 1: odd field, 0: even field */
+uint8 im2_flag;                   /* 1= Interlace mode 2 is being used */
+uint8 interlaced;                 /* 1: Interlaced mode 1 or 2 */
+uint8 vdp_pal;                    /* 1: PAL , 0: NTSC (default) */
+uint8 h_counter;                  /* Horizontal counter */
+uint16 v_counter;                 /* Vertical counter */
+uint16 vc_max;                    /* Vertical counter overflow value */
+uint16 lines_per_frame;           /* PAL: 313 lines, NTSC: 262 lines */
+uint16 max_sprite_pixels;         /* Max. sprites pixels per line (parsing & rendering) */
+uint32 fifo_cycles[4];            /* VDP FIFO read-out cycles */
+uint32 hvc_latch;                 /* latched HV counter */
+uint32 vint_cycle;                /* VINT occurence cycle */
+const uint8 *hctab;               /* pointer to H Counter table */
+uint32 vram_mask = 0xFFFF;        /* VRAM address mask ($FFFF: 64K mode, $1FFFF: 128K mode) */
+uint16 cram_ext[0x100];           /* extended CRAM (256 x 15-bit, 0BBBBBGGGGGRRRRR) */
+uint16 vdp_dbg;                   /* VDP test/debug register ($C0001C) */
+
+/* Function pointers */
+void (*vdp_68k_data_w)(unsigned int data);
+void (*vdp_z80_data_w)(unsigned int data);
+unsigned int (*vdp_68k_data_r)(void);
+unsigned int (*vdp_z80_data_r)(void);
+
+/* Function prototypes */
+static void vdp_68k_data_w_m4(unsigned int data);
+static void vdp_68k_data_w_m5(unsigned int data);
+static unsigned int vdp_68k_data_r_m4(void);
+static unsigned int vdp_68k_data_r_m5(void);
+static void vdp_z80_data_w_m4(unsigned int data);
+static void vdp_z80_data_w_m5(unsigned int data);
+static unsigned int vdp_z80_data_r_m4(void);
+static unsigned int vdp_z80_data_r_m5(void);
+static void vdp_z80_data_w_ms(unsigned int data);
+static void vdp_z80_data_w_gg(unsigned int data);
+static void vdp_z80_data_w_sg(unsigned int data);
+static void vdp_bus_w(unsigned int data);
+static void vdp_reg_w(unsigned int r, unsigned int d, unsigned int cycles);
+static void vdp_dma_68k_ext(unsigned int length);
+static void vdp_dma_68k_ram(unsigned int length);
+static void vdp_dma_68k_io(unsigned int length);
+static void vdp_dma_copy(unsigned int length);
+static void vdp_dma_fill(unsigned int length);
+
+/* Tables that define the playfield layout */
+static const uint8 hscroll_mask_table[] = { 0x00, 0x07, 0xF8, 0xFF };
+static const uint8 shift_table[]        = { 6, 7, 0, 8 };
+static const uint8 col_mask_table[]     = { 0x0F, 0x1F, 0x0F, 0x3F };
+static const uint16 row_mask_table[]    = { 0x0FF, 0x1FF, 0x2FF, 0x3FF };
+
+static uint8 border;            /* Border color index */
+static uint8 pending;           /* Pending write flag */
+static uint8 code;              /* Code register */
+static uint32 addr;             /* Address register (A16 used in 128K mode) */
+static uint32 addr_latch;       /* Latched A16, A15, A14 of address */
+static uint32 sat_base_mask;    /* Base bits of SAT */
+static uint16 sat_addr_mask;    /* Index bits of SAT */
+static uint16 dma_src;          /* DMA source address */
+static int dmafill;             /* DMA Fill pending flag */
+static int cached_write;        /* 2nd part of 32-bit CTRL port write (Genesis mode) or LSB of CRAM data (Game Gear mode) */
+static uint16 fifo[4];          /* FIFO ring-buffer */
+static int fifo_idx;            /* FIFO write index */
+static int fifo_byte_access;    /* FIFO byte access flag */
+static int *fifo_timing;        /* FIFO slots timing table */
+static int hblank_start_cycle;  /* HBLANK flag set cycle */
+static int hblank_end_cycle;    /* HBLANK flag clear cycle */
+static uint32 addr_mask = 0xFFFF; /* Address register mask */
+static uint32 vdp_bus_cycle;    /* Current cycle of VDP internal bus write */
+static uint32 vdp_dma_step;     /* M-cycles per DMA access during 68k bus DMA */
+uint8 ext_bg_bank[64];          /* $9FA5 + $99xx: palette bank of each group of 64 tiles (plane A/window, plane B) */
+uint8 ext_obj;                  /* $9FA5 + $9A0x: bit 0: 256 sprites, bit 1: palette bank per sprite, bit 2: per tile group */
+int ext_tramas;                /* Dither merging asked by software ($9FA5 + $9801) */
+static uint8 ext_dma_fast;      /* Fast DMA opened by software ($9FA5 + $9B01) */
+/* Words per line, measured on the MCD+ core (encargos/svpdma): 16 KB take 27 lines from RAM, 37 from ROM.
+   21 from SVP RAM (the core reads ahead) */
+#define EXT_DMA_FAST_WORDS (((reg[23] & 0x7f) >= 0x70) ? 308 : (svp && ((reg[23] & 0x5c) == 0x18) && !(svp->memcfg & 0x2000)) ? 384 : 220)
+
+/* 128K VRAM mode is active (needs 2nd VRAM chip, Mode 5 and register #1 bit 7) */
+#define VRAM_128K_ACTIVE() (vram_mask > 0xFFFF)
+
+/* 128K VRAM mode enabled on a standard 64K VRAM console (single 8-bit DRAM bank) */
+#define VRAM_128K_DRAM() (!VRAM_128K_ACTIVE() && (system_hw & SYSTEM_MD) && ((reg[1] & 0x84) == 0x84))
+
+/* 16-bit VRAM bus slot timing (one access slot per word whenever Mode 5 + register #1 bit 7 is set) */
+#define VDP_128K_SLOT() (VRAM_128K_ACTIVE() || VRAM_128K_DRAM())
+
+/* 128K mode address swizzling on a standard 64K VRAM chip (matches core/vdp.vhd M128_DRAM) */
+#define VRAM_128K_TO_64K_BYTE(a) \
+  (((((a) >> 1) & 0xFC00) | ((a) & 0x03FC) | (((a) >> 9) & 0x02) | (((a) >> 1) & 0x01)) ^ 1)
+
+/* Extended palette (register $1E) */
+#define EXT_PAL_ACTIVE()  (ext_pal)
+uint8 ext_pal;                    /* register $1E bits 0-2 (always 0 if extension is disabled) */
+static uint8 ext_pal_key;         /* previous register write was $1F = $A5 */
+uint8 ext_8bpp;                   /* $1E bit 4: tiles with palette 3 are 8 bits per pixel, pixels two dots wide (needs $1E bit 2 and $1A bit 2) */
+static uint8 ext_pal_md;          /* $1E bit 3: CRAM is written and read in the 9-bit format, but keeps its 15-bit colors */
+static uint8 ext_pal_init;        /* extra CRAM banks initialized from standard CRAM */
+
+/* 9-bit to 15-bit color conversion */
+#define EXPAND_C3(c) (((c) << 2) | ((c) >> 1))
+#define EXPAND_CRAM(c) ((EXPAND_C3(((c) >> 6) & 7) << 10) | (EXPAND_C3(((c) >> 3) & 7) << 5) | EXPAND_C3((c) & 7))
+
+static void vdp_vram_mode_update(void);
+static void vdp_update_bases(void);
+static void cram_ext_w(unsigned int address, unsigned int data);
+static void cram_ext_refresh(void);
+
+ /* set Z80 or 68k interrupt lines */
+static void (*set_irq_line)(unsigned int level);
+static void (*set_irq_line_delay)(unsigned int level);
+
+/* Vertical counter overflow values (see hvc.h) */
+static const uint16 vc_table[4][2] = 
+{
+  /* NTSC, PAL */
+  {0xDA , 0xF2},  /* Mode 4 (192 lines) */
+  {0xEA , 0x102}, /* Mode 5 (224 lines) */
+  {0xDA , 0xF2},  /* Mode 4 (192 lines) */
+  {0x106, 0x10A}  /* Mode 5 (240 lines) */
+};
+
+/* FIFO access slots timings */
+static const int fifo_timing_h32[] = 
+{
+  230, 510, 810, 970, 1130, 1450, 1610, 1770, 2090, 2250, 2410, 2730, 2890, 3050, 3350, 3370,
+  MCYCLES_PER_LINE + 230, MCYCLES_PER_LINE + 510, MCYCLES_PER_LINE + 810, MCYCLES_PER_LINE + 970, 
+  MCYCLES_PER_LINE + 1130, MCYCLES_PER_LINE + 1450, MCYCLES_PER_LINE + 1610, MCYCLES_PER_LINE + 1770, 
+  MCYCLES_PER_LINE + 2090, MCYCLES_PER_LINE + 2250, MCYCLES_PER_LINE + 2410, MCYCLES_PER_LINE + 2730 
+};
+
+static const int fifo_timing_h40[] = 
+{
+  352, 820, 948, 1076, 1332, 1460, 1588, 1844, 1972, 2100, 2356, 2484, 2612, 2868, 2996, 3124, 3364, 3380,
+  MCYCLES_PER_LINE + 352, MCYCLES_PER_LINE + 820, MCYCLES_PER_LINE + 948, MCYCLES_PER_LINE + 1076, 
+  MCYCLES_PER_LINE + 1332, MCYCLES_PER_LINE + 1460, MCYCLES_PER_LINE + 1588, MCYCLES_PER_LINE + 1844, 
+  MCYCLES_PER_LINE + 1972, MCYCLES_PER_LINE + 2100, MCYCLES_PER_LINE + 2356, MCYCLES_PER_LINE + 2484
+};
+
+/* DMA Timings (number of access slots per line) */
+static const uint8 dma_timing[2][2] =
+{
+/* H32, H40 */
+  {16 , 18},  /* active display */
+  {166, 204}  /* blank display */
+};
+
+/* DMA processing functions (set by VDP register 23 high nibble) */
+static void (*const dma_func[16])(unsigned int length) =
+{
+  /* 0x0-0x3 : DMA from 68k bus $000000-$7FFFFF (external area) */
+  vdp_dma_68k_ext,vdp_dma_68k_ext,vdp_dma_68k_ext,vdp_dma_68k_ext,
+
+  /* 0x4-0x7 : DMA from 68k bus $800000-$FFFFFF (internal RAM & I/O) */
+  vdp_dma_68k_ram, vdp_dma_68k_io,vdp_dma_68k_ram,vdp_dma_68k_ram,
+
+  /* 0x8-0xB : DMA Fill */
+  vdp_dma_fill,vdp_dma_fill,vdp_dma_fill,vdp_dma_fill,
+
+  /* 0xC-0xF : DMA Copy */
+  vdp_dma_copy,vdp_dma_copy,vdp_dma_copy,vdp_dma_copy
+};
+
+/* BG rendering functions */
+static void (*const render_bg_modes[16])(int line) =
+{
+  render_bg_m0,   /* Graphics I */
+  render_bg_m2,   /* Graphics II */
+  render_bg_m4,   /* Mode 4 */
+  render_bg_m4,   /* Mode 4 */
+  render_bg_m3,   /* Multicolor */
+  render_bg_m3x,  /* Multicolor (Extended PG) */
+  render_bg_m4,   /* Mode 4 */
+  render_bg_m4,   /* Mode 4 */
+  render_bg_m1,   /* Text */
+  render_bg_m1x,  /* Text (Extended PG) */
+  render_bg_m4,   /* Mode 4 */
+  render_bg_m4,   /* Mode 4 */
+  render_bg_inv,  /* Invalid (1+3) */
+  render_bg_inv,  /* Invalid (1+2+3) */
+  render_bg_m4,   /* Mode 4 */
+  render_bg_m4,   /* Mode 4 */
+};
+
+/*--------------------------------------------------------------------------*/
+/* Init, reset, context functions                                           */
+/*--------------------------------------------------------------------------*/
+
+void vdp_init(void)
+{
+  /* PAL/NTSC timings */
+  lines_per_frame = vdp_pal ? 313: 262;
+
+  /* CPU interrupt line(s)*/
+  if ((system_hw & SYSTEM_PBC) == SYSTEM_MD)
+  {
+    /* 68k cpu */
+    set_irq_line = m68k_set_irq;
+    set_irq_line_delay = m68k_set_irq_delay;
+  }
+  else
+  {
+    /* Z80 cpu */
+    set_irq_line = z80_set_irq_line;
+    set_irq_line_delay = z80_set_irq_line;
+  }
+}
+
+void vdp_reset(void)
+{
+  int i;
+
+  memset ((char *) sat, 0, sizeof (sat));
+  memset ((char *) vram, 0, sizeof (vram));
+  memset ((char *) cram, 0, sizeof (cram));
+  memset ((char *) vsram, 0, sizeof (vsram));
+  memset ((char *) reg, 0, sizeof (reg));
+
+  addr            = 0;
+  addr_latch      = 0;
+  code            = 0;
+  pending         = 0;
+  border          = 0;
+  hint_pending    = 0;
+  vint_pending    = 0;
+  dmafill         = 0;
+  dma_src         = 0;
+  dma_type        = 0;
+  dma_length      = 0;
+  dma_endCycles   = 0;
+  odd_frame       = 0;
+  im2_flag        = 0;
+  interlaced      = 0;
+  fifo_idx        = 0;
+  cached_write    = -1;
+  fifo_byte_access = 1;
+  vdp_dbg         = 0;
+  vdp_bus_cycle   = 0;
+  vdp_dma_step    = 0;
+  ext_dma_fast    = 0;
+  ext_tramas      = 0;
+  ext_obj         = 0;
+  memset(ext_bg_bank, 2, 32);
+  memset(ext_bg_bank + 32, 0, 32);
+  line_rendered   = -1;
+  satb_parsed_line = -2;
+
+  ntab = 0;
+  ntbb = 0;
+  ntwb = 0;
+  satb = 0;
+  hscb = 0;
+
+  vscroll = 0;
+
+  hscroll_mask        = 0x00;
+  playfield_shift     = 6;
+  playfield_col_mask  = 0x0F;
+  playfield_row_mask  = 0x0FF;
+  sat_base_mask       = 0xFE00;
+  sat_addr_mask       = 0x01FF;
+
+  /* 128K VRAM extension (register #1 is cleared so 64K mode is always enabled by default) */
+  vram_mask = 0xFFFF;
+  addr_mask = (EXT_VRAM_128K || (system_hw & SYSTEM_MD)) ? 0x1FFFF : 0xFFFF;
+  bg_cache_update();
+
+  /* extended palette */
+  memset ((char *) cram_ext, 0, sizeof (cram_ext));
+  ext_pal = 0; ext_pal_md = 0; ext_8bpp = 0;
+  ext_pal_key = 0;
+  ext_pal_init = 0;
+
+  /* reset pattern cache changes */
+  bg_list_index = 0;
+  memset ((char *) bg_name_dirty, 0, sizeof (bg_name_dirty));
+  memset ((char *) bg_name_list, 0, sizeof (bg_name_list));
+
+  /* default Window clipping */
+  window_clip(0,0);
+
+  /* reset VDP status */
+  if (system_hw & SYSTEM_MD)
+  {
+    status = vdp_pal;
+  }
+  else
+  {
+    status = 0;
+  }
+
+  /* default display area */
+  bitmap.viewport.w   = 256;
+  bitmap.viewport.h   = 192;
+  bitmap.viewport.ow  = 256;
+  bitmap.viewport.oh  = 192;
+
+  /* default HVC */
+  hvc_latch = 0x10000;
+  hctab = cycle2hc32;
+  vc_max = vc_table[0][vdp_pal];
+  v_counter = bitmap.viewport.h;
+  h_counter = 0xff;
+
+  /* default sprite pixel width */
+  max_sprite_pixels = 256;
+
+  /* default FIFO access slots timings */
+  fifo_timing = (int *)fifo_timing_h32;
+
+  /* default VINT timing */
+  vint_cycle = VINT_H32_MCYCLE;
+
+  /* default HBLANK flag timings */
+  hblank_start_cycle = HBLANK_H32_START_MCYCLE;
+  hblank_end_cycle = HBLANK_H32_END_MCYCLE;
+
+  /* default overscan area */
+  if ((system_hw == SYSTEM_GG) && !config.gg_extra)
+  {
+    /* Display area reduced to 160x144 if overscan is disabled */
+    bitmap.viewport.x = (config.overscan & 2) ? 14 : -48;
+    bitmap.viewport.y = (config.overscan & 1) ? (24 * (vdp_pal + 1)) : -24;
+  }
+  else
+  {
+    bitmap.viewport.x = (config.overscan & 2) * 7;
+    bitmap.viewport.y = (config.overscan & 1) * 24 * (vdp_pal + 1);
+  }
+
+  /* default rendering mode */
+  update_bg_pattern_cache = update_bg_pattern_cache_m4;
+  if (system_hw < SYSTEM_MD)
+  {
+    /* Mode 0 */
+    render_bg = render_bg_m0;
+    render_obj = render_obj_tms;
+    parse_satb = parse_satb_tms;
+  }
+  else
+  {
+    /* Mode 4 */
+    render_bg = render_bg_m4;
+    render_obj = render_obj_m4;
+    parse_satb = parse_satb_m4;
+  }
+
+  /* default 68k bus interface (Mega Drive VDP only) */
+  vdp_68k_data_w = vdp_68k_data_w_m4;
+  vdp_68k_data_r = vdp_68k_data_r_m4;
+
+  /* default Z80 bus interface */
+  switch (system_hw)
+  {
+    case SYSTEM_SG:
+    case SYSTEM_SGII:
+    case SYSTEM_SGII_RAM_EXT:
+    {
+      /* SG-1000 (TMS99xx) or SG-1000 II (315-5066) VDP */
+      vdp_z80_data_w = vdp_z80_data_w_sg;
+      vdp_z80_data_r = vdp_z80_data_r_m4;
+      break;
+    }
+
+    case SYSTEM_GG:
+    {
+      /* Game Gear VDP */
+      vdp_z80_data_w = vdp_z80_data_w_gg;
+      vdp_z80_data_r = vdp_z80_data_r_m4;
+      break;
+    }
+
+    case SYSTEM_MARKIII:
+    case SYSTEM_SMS:
+    case SYSTEM_SMS2:
+    case SYSTEM_GGMS:
+    {
+      /* Master System or Game Gear (in MS compatibility mode) VDP  */
+      vdp_z80_data_w = vdp_z80_data_w_ms;
+      vdp_z80_data_r = vdp_z80_data_r_m4;
+      break;
+    }
+
+    default:
+    {
+      /* Mega Drive VDP (in MS compatibility mode) */
+      vdp_z80_data_w = vdp_z80_data_w_m4;
+      vdp_z80_data_r = vdp_z80_data_r_m4;
+      break;
+    }
+  }
+
+  /* H-INT is disabled on startup (verified on VA4 MD1 with 315-5313 VDP) */
+  reg[10] = 0xFF;
+  
+  /* Master System specific */
+  if ((system_hw & SYSTEM_SMS) && (!(config.bios & 1) || !(system_bios & SYSTEM_SMS)))
+  {
+    /* force registers initialization (normally done by BOOT ROM on all Master System models) */
+    vdp_reg_w(0, 0x36, 0);
+    vdp_reg_w(1, 0x80, 0);
+    vdp_reg_w(2, 0xFF, 0);
+    vdp_reg_w(3, 0xFF, 0);
+    vdp_reg_w(4, 0xFF, 0);
+    vdp_reg_w(5, 0xFF, 0);
+    vdp_reg_w(6, 0xFF, 0);
+
+    /* Mode 4 */
+    render_bg = render_bg_m4;
+    render_obj = render_obj_m4;
+    parse_satb = parse_satb_m4;
+  }
+
+  /* Game Gear specific */
+  else if (system_hw & SYSTEM_GG)
+  {
+    /* following registers are uninitialized and should have random value */
+    /* but clearing VDP reg #2 breaks Sega logo in 'The Terminator' so we use 0xFF by default */
+    vdp_reg_w(2, 0xFF, 0);
+    vdp_reg_w(3, 0xFF, 0);
+    vdp_reg_w(4, 0xFF, 0);
+    vdp_reg_w(5, 0xFF, 0);
+    vdp_reg_w(6, 0xFF, 0);
+  }
+
+  /* Mega Drive specific */
+  else if (((system_hw == SYSTEM_MD) || (system_hw == SYSTEM_MCD)) && (config.bios & 1) && !(system_bios & SYSTEM_MD))
+  {
+    /* force registers initialization (normally done by BOOT ROM, only on Mega Drive model with TMSS) */
+    vdp_reg_w(0 , 0x04, 0);
+    vdp_reg_w(1 , 0x04, 0);
+    vdp_reg_w(12, 0x81, 0);
+    vdp_reg_w(15, 0x02, 0);
+  }
+
+  /* reset color palette */
+  for(i = 0; i < 0x20; i ++)
+  {
+    color_update_m4(i, 0x00);
+  }
+  color_update_m4(0x40, 0x00);
+}
+
+int vdp_context_save(uint8 *state)
+{
+  int bufferptr = 0;
+  uint16 tmp16;
+  int tmp_dmafill;
+  int tmp_fifo_idx;
+
+  save_param(sat, 0x400);
+  save_param(vram, 0x10000);
+  save_param(cram, sizeof(cram));
+  save_param(vsram, sizeof(vsram));
+  save_param(reg, sizeof(reg));
+  tmp16 = addr & 0xFFFF; save_param(&tmp16, sizeof(tmp16));
+  tmp16 = addr_latch & 0xFFFF; save_param(&tmp16, sizeof(tmp16));
+  save_param(&code, sizeof(code));
+  save_param(&pending, sizeof(pending));
+  save_param(&status, sizeof(status));
+  /* Store A16 of addr/addr_latch and 16-bit vdp_dbg in unused upper bits of dmafill and fifo_idx */
+  /* so savestate size and layout remain 100% backward-compatible with old savestates.            */
+  tmp_dmafill = (dmafill & 1) | (int)(addr & 0x10000) | (int)((addr_latch & 0x10000) << 1);
+  tmp_fifo_idx = (fifo_idx & 3) | (int)((uint32)vdp_dbg << 16);
+  save_param(&tmp_dmafill, sizeof(dmafill));
+  save_param(&tmp_fifo_idx, sizeof(fifo_idx));
+  save_param(&fifo, sizeof(fifo));
+  save_param(&h_counter, sizeof(h_counter));
+  save_param(&hint_pending, sizeof(hint_pending));
+  save_param(&vint_pending, sizeof(vint_pending));
+  save_param(&dma_length, sizeof(dma_length));
+  save_param(&dma_type, sizeof(dma_type));
+  save_param(&dma_src, sizeof(dma_src));
+  save_param(&cached_write, sizeof(cached_write));
+  return bufferptr;
+}
+
+int vdp_context_load(uint8 *state)
+{
+  int i, bufferptr = 0;
+  uint8 temp_reg[0x20];
+  uint16 tmp16;
+
+  /* prevent spurious VRAM re-arrangement when registers are restored */
+  /* (128K mode is restored by vdp_ext_context_load) */
+  if (vram_mask > 0xFFFF)
+  {
+    reg[1] &= ~0x80;
+    vram_mask = 0xFFFF;
+  }
+
+  load_param(sat, 0x400);
+  load_param(vram, 0x10000);
+  load_param(cram, sizeof(cram));
+  load_param(vsram, sizeof(vsram));
+  load_param(temp_reg, sizeof(temp_reg));
+
+  /* restore VDP registers */
+  if (system_hw < SYSTEM_MD)
+  {
+    if (system_hw >= SYSTEM_MARKIII)
+    {
+      for (i=0;i<0x10;i++) 
+      {
+        pending = 1;
+        addr_latch = temp_reg[i];
+        vdp_sms_ctrl_w(0x80 | i);
+      }
+    }
+    else
+    {
+      /* TMS-99xx registers are updated directly to prevent spurious 4K->16K VRAM switching */
+      for (i=0;i<0x08;i++) 
+      {
+        reg[i] = temp_reg[i];
+      }
+
+      /* Rendering mode */
+      render_bg = render_bg_modes[((reg[0] & 0x02) | (reg[1] & 0x18)) >> 1];
+    }
+  }
+  else
+  {
+    /* first restore VDP register #1 bit 2 value to prevent spurious Mode4->Mode5 VRAM switching */
+    reg[1] = (reg[1] & ~0x04) | (temp_reg[1] & 0x04);
+
+    for (i=0;i<0x20;i++) 
+    {
+      vdp_reg_w(i, (i == 1) ? (temp_reg[i] & (EXT_VRAM_128K ? 0x7F : 0xFF)) : temp_reg[i], 0);
+    }
+  }
+
+  load_param(&tmp16, sizeof(tmp16)); addr = tmp16;
+  load_param(&tmp16, sizeof(tmp16)); addr_latch = tmp16;
+  load_param(&code, sizeof(code));
+  load_param(&pending, sizeof(pending));
+  load_param(&status, sizeof(status));
+  load_param(&dmafill, sizeof(dmafill));
+  if (system_hw & SYSTEM_MD)
+  {
+    addr |= ((uint32)dmafill & 0x10000);
+    addr_latch |= (((uint32)dmafill >> 1) & 0x10000);
+  }
+  dmafill &= 1;
+  load_param(&fifo_idx, sizeof(fifo_idx));
+  vdp_dbg = (system_hw & SYSTEM_MD) ? (uint16)(((uint32)fifo_idx >> 16) & 0xFFFF) : 0;
+  fifo_idx = (unsigned int)fifo_idx & 3;
+  load_param(&fifo, sizeof(fifo));
+  load_param(&h_counter, sizeof(h_counter));
+  load_param(&hint_pending, sizeof(hint_pending));
+  load_param(&vint_pending, sizeof(vint_pending));
+  load_param(&dma_length, sizeof(dma_length));
+  load_param(&dma_type, sizeof(dma_type));
+  load_param(&dma_src, sizeof(dma_src));
+  load_param(&cached_write, sizeof(cached_write));
+
+  /* restore FIFO byte access flag */
+  fifo_byte_access = (((code & 0x0F) < 0x03) && !VDP_128K_SLOT()) ? 1 : 0;
+
+  /* restore current NTSC/PAL mode */
+  if (system_hw & SYSTEM_MD)
+  {
+    status = (status & ~1) | vdp_pal;
+  }
+
+  if (reg[1] & 0x04)
+  {
+    /* Mode 5 */
+    bg_list_index = 0x800;
+
+    /* reinitialize palette */
+    color_update_m5(0, *(uint16 *)&cram[border << 1]);
+    for(i = 1; i < 0x40; i++)
+    {
+      color_update_m5(i, *(uint16 *)&cram[i << 1]);
+    }
+
+    /* reinitialize rendering functions */
+    update_bg_pattern_cache = update_bg_pattern_cache_m5;
+    parse_satb = parse_satb_m5;
+    render_bg = (reg[11] & 0x04) ? (config.enhanced_vscroll ? render_bg_m5_vs_enhanced : render_bg_m5_vs) : render_bg_m5;
+    render_obj = (reg[12] & 0x08) ? render_obj_m5_ste : render_obj_m5;
+
+    /* reinitialize bus access functions */
+    vdp_68k_data_w = vdp_68k_data_w_m5;
+    vdp_z80_data_w = vdp_z80_data_w_m5;
+    vdp_68k_data_r = vdp_68k_data_r_m5;
+    vdp_z80_data_r = vdp_z80_data_r_m5;
+
+    /* clear HVC latched value (unless HVC latch bit is set) */
+    if (!(reg[0] & 0x02))
+    {
+      hvc_latch = 0;
+    }
+
+    /* restore vertical counter max value */
+    vc_max = vc_table[(reg[1] >> 2) & 3][vdp_pal];
+
+    /* indicate display height change should be applied on next frame */
+    bitmap.viewport.changed |= 2; 
+  }
+  else
+  {
+    /* Modes 0,1,2,3,4 */
+    bg_list_index = 0x200;
+
+    /* reinitialize palette */
+    for(i = 0; i < 0x20; i ++)
+    {
+      color_update_m4(i, *(uint16 *)&cram[i << 1]);
+    }
+    color_update_m4(0x40, *(uint16 *)&cram[(0x10 | (border & 0x0F)) << 1]);
+  }
+
+  /* invalidate tile cache */
+  for (i=0;i<bg_list_index;i++) 
+  {
+    bg_name_list[i]=i;
+    bg_name_dirty[i]=0xFF;
+  }
+
+  return bufferptr;
+}
+
+
+/*--------------------------------------------------------------------------*/
+/* DMA update function (Mega Drive VDP only)                                */
+/*--------------------------------------------------------------------------*/
+
+void vdp_dma_update(unsigned int cycles)
+{
+  int dma_cycles, dma_bytes;
+
+  /* DMA transfer rate (bytes per line) 
+
+      DMA Mode      Width       Display      Transfer Count
+      -----------------------------------------------------
+      68K > VDP     32-cell     Active       16
+                                Blanking     166
+                    40-cell     Active       18
+                                Blanking     204
+      VRAM Fill     32-cell     Active       15
+                                Blanking     165
+                    40-cell     Active       17
+                                Blanking     203
+      VRAM Copy     32-cell     Active       8
+                                Blanking     83
+                    40-cell     Active       9
+                                Blanking     102
+
+   'Active' is the active display period, 'Blanking' is either the vertical
+   blanking period or when the display is forcibly blanked via register #1.
+
+   The above transfer counts are all in bytes, unless the destination is
+   CRAM or VSRAM for a 68K > VDP transfer, in which case it is in words.
+  */
+  unsigned int rate = dma_timing[(status & 8) || !(reg[1] & 0x40)][reg[12] & 1];
+
+  /* VRAM is accessed through a 16-bit bus in 128K mode (one word = 1 access) */
+  int word_access = (dma_type == 0) || ((dma_type == 1) && VDP_128K_SLOT());
+
+  /* Adjust for 68k bus DMA to VRAM (one word = 2 access) or DMA Copy (one read + one write = 2 access) */
+  if (!word_access)
+    rate = rate >> (dma_type & 1);
+  
+  /* Adjust for 68k bus DMA to CRAM or VSRAM when display is off (one additional access slot is lost for each refresh slot) */
+  if (word_access)
+  {
+    if (rate == 166) rate = 161;      /* 5 refresh slots per line in H32 mode when display is off */
+    else if (rate == 204) rate = 198; /* 6 refresh slots per line in H40 mode when display is off */
+  }
+
+  /* Adjust DMA start cycle for DMA fill to take in account intial data port write */
+  else if (dmafill)
+  {
+    cycles += (2 * (MCYCLES_PER_LINE / rate));
+  }
+
+  /* Fast 68k->VDP DMA opened by software ($9FA5 + $9B01), same speed during active display and blanking. */
+  /* The rate is limited by the source bus cycle, not by VDP access slots (MCD+ core: independent VRAM port) */
+  if (ext_dma_fast && (dma_type < 2))
+  {
+    rate = EXT_DMA_FAST_WORDS;
+  }
+
+  /* "Turbo DMA" extension */
+  if (EXT_DMA_SPEED != 1)
+  {
+    /* maximal rate is limited to prevent 32-bit overflow (whole frame = 313 x 3420 cycles) */
+    rate = EXT_DMA_SPEED ? (rate * EXT_DMA_SPEED) : 2048;
+  }
+
+  /* Available DMA cycles */
+  if (status & 8)
+  {
+    /* Process DMA until the end of VBLANK */
+    /* NOTE: DMA timings can not change during VBLANK because active display width cannot be modified. */
+    /* Indeed, writing VDP registers during DMA is either impossible (when doing DMA from 68k bus, CPU */
+    /* is locked) or will abort DMA operation (in case of DMA Fill or Copy). */
+    dma_cycles = ((lines_per_frame - bitmap.viewport.h - 1) * MCYCLES_PER_LINE) - cycles;
+  }
+  else
+  {
+    /* Process DMA until the end of current line */
+    dma_cycles = (mcycles_vdp + MCYCLES_PER_LINE) - cycles;
+  }
+
+  /* Max number of DMA bytes to be processed */
+  dma_bytes = (dma_cycles * rate) / MCYCLES_PER_LINE;
+
+#ifdef LOGVDP
+  error("[%d(%d)][%d(%d)] DMA type %d (%d access/line)(%d cycles left)-> %d access (%d remaining) (%x)\n", v_counter, (v_counter + (cycles - mcycles_vdp)/MCYCLES_PER_LINE)%lines_per_frame, cycles, cycles%MCYCLES_PER_LINE,dma_type, rate, dma_cycles, dma_bytes, dma_length, m68k_get_reg(M68K_REG_PC));
+#endif
+
+  /* Check if DMA can be finished within current timeframe */
+  if (dma_length < dma_bytes)
+  {
+    /* Adjust remaining DMA bytes */
+    dma_bytes = dma_length;
+    dma_cycles = (dma_bytes * MCYCLES_PER_LINE) / rate;
+  }
+
+  /* Set DMA end cycle */
+  dma_endCycles = cycles + dma_cycles;
+#ifdef LOGVDP
+  error("-->DMA ends at %d cycles\n", dma_endCycles);
+#endif
+
+  /* Check if 68k bus is accessed by DMA */
+  if (dma_type < 2)
+  {
+    /* 68K is waiting during DMA from 68k bus */
+    m68k.cycles = dma_endCycles;
+    svp_dma_fin = dma_endCycles;
+    svp_dma_rapida = ext_dma_fast;
+#ifdef LOGVDP
+    error("-->68K CPU waiting for %d cycles\n", dma_cycles);
+#endif
+
+    /* Check if Z80 is waiting for 68k bus */
+    if (zstate & 4)
+    {
+      /* force Z80 to wait until end of DMA timeframe */
+      Z80.cycles = dma_endCycles;
+#ifdef LOGVDP
+      error("-->Z80 CPU waiting for %d cycles\n", dma_cycles);
+#endif
+    }
+  }
+  else
+  {
+    /* Set DMA Busy flag only when 68K can read it */
+    status |= 0x02;
+  }
+
+  /* Process DMA */
+  if (dma_bytes > 0)
+  {
+    /* Track per-access cycle for mid-frame / mid-line VDP updates */
+    vdp_bus_cycle = cycles;
+    vdp_dma_step = dma_cycles / dma_bytes;
+
+    /* Update DMA length */
+    dma_length -= dma_bytes;
+
+    /* Process DMA operation */
+    dma_func[reg[23] >> 4](dma_bytes);
+
+    vdp_dma_step = 0;
+    /* Check if DMA is finished */
+    if (!dma_length)
+    {
+      /* DMA source address registers are incremented during DMA (even DMA Fill) */
+      uint16 end = reg[21] + (reg[22] << 8) + reg[19] + (reg[20] << 8);
+      reg[21] = end & 0xff;
+      reg[22] = end >> 8;
+
+      /* DMA length registers are decremented during DMA */
+      reg[19] = reg[20] = 0;
+
+      /* perform cached write, if any */
+      if (cached_write >= 0)
+      {
+        vdp_68k_ctrl_w(cached_write);
+        cached_write = -1;
+      }
+
+      /* indicate Z80 is not waiting for 68k bus at the end of DMA timeframe */
+      zstate &= ~4;
+    }
+  }
+}
+
+
+/*--------------------------------------------------------------------------*/
+/* Control port access functions                                            */
+/*--------------------------------------------------------------------------*/
+
+void vdp_68k_ctrl_w(unsigned int data)
+{
+  /* Check pending flag */
+  if (pending == 0)
+  {
+    /* A single long word write instruction could have started DMA with the first word */
+    if (dma_length)
+    {
+      /* 68k is frozen during 68k bus DMA */
+      /* Second word should be written after DMA completion */
+      /* See Formula One & Kawasaki Superbike Challenge */
+      if (dma_type < 2)
+      {
+        /* Latch second control word for later */
+        cached_write = data;
+        return;
+      }
+    }
+
+    /* Update address and code registers */
+    addr = addr_latch | (data & 0x3FFF);
+    code = ((code & 0x3C) | ((data >> 14) & 0x03));
+
+    /* Check CD0-CD1 bits */
+    if ((data & 0xC000) == 0x8000)
+    {
+      /* VDP register write */
+      vdp_reg_w((data >> 8) & 0x1F, data & 0xFF, m68k.cycles);
+    }
+    else
+    {
+      /* Set pending flag (Mode 5 only) */
+      pending = reg[1] & 4;
+    }
+  }
+  else
+  {
+    /* Clear pending flag */
+    pending = 0;
+
+    /* Save address bits A16, A15 and A14 */
+    addr_latch = ((data & 7) << 14) & addr_mask;
+
+    /* Update address and code registers */
+    addr = addr_latch | (addr & 0x3FFF);
+    code = ((code & 0x03) | ((data >> 2) & 0x3C));
+
+    /* Detect DMA operation (CD5 bit set) */
+    if (code & 0x20)
+    {
+      /* DMA must be enabled */
+      if (reg[1] & 0x10)
+      {
+        /* DMA type */
+        switch (reg[23] >> 6)
+        {
+          case 2:
+          {
+            /* DMA Fill */
+            dma_type = 2;
+
+            /* DMA is pending until next DATA port write */
+            dmafill = 1;
+
+            /* Set DMA Busy flag */
+            status |= 0x02;
+
+            /* DMA end cycle is not initialized yet (this prevents DMA Busy flag from being cleared on VDP status read) */
+            dma_endCycles = 0xffffffff;
+            break;
+          }
+
+          case 3:
+          {
+            /* DMA Copy */
+            dma_type = 3;
+
+            /* DMA length */
+            dma_length = (reg[20] << 8) | reg[19];
+
+            /* Zero DMA length (pre-decrementing counter) */
+            if (!dma_length)
+            {
+              dma_length = 0x10000;
+            }
+
+            /* DMA source address */
+            dma_src = (reg[22] << 8) | reg[21];
+
+            /* Trigger DMA */
+            vdp_dma_update(m68k.cycles);
+            break;
+          }
+
+          default:
+          {
+            /* DMA from 68k bus */
+            dma_type = (code & 0x06) ? 0 : 1;
+
+            /* DMA length */
+            dma_length = (reg[20] << 8) | reg[19];
+
+            /* Zero DMA length (pre-decrementing counter) */
+            if (!dma_length)
+            {
+              dma_length = 0x10000;
+            }
+
+            /* DMA source address */
+            dma_src = (reg[22] << 8) | reg[21];
+
+            /* Transfer from SVP ROM/RAM ($000000-$3fffff) or CD Word-RAM ($200000-$3fffff/$600000-$7fffff) */
+            if (((system_hw == SYSTEM_MCD) && ((reg[23] & 0x70) == ((scd.cartridge.boot >> 1) + 0x10))) || (svp && (!svp->plus || (svp->memcfg & 0x1000)) && !(reg[23] & 0x60)))
+            {
+              /* source data is available with one cycle delay, i.e first word written by VDP is */
+              /* previous data being held on 68k bus at that time, then source words are written */
+              /* normally to VDP RAM, with only last source word being ignored */
+              addr = (addr + reg[15]) & addr_mask;
+              dma_length--;
+            }
+
+            /* Trigger DMA */
+            vdp_dma_update(m68k.cycles);
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  /* 
+     FIFO emulation (Chaos Engine/Soldier of Fortune, Double Clutch, Sol Deace) 
+     --------------------------------------------------------------------------
+     Each VRAM access is byte wide, so one VRAM write (word) need two access slots.
+
+     NOTE: Invalid codes 0x00, 0x08 and 0x09 behaves the same as VRAM access (0x01) i.e,
+     although no data is written, two access slots are required to empty the FIFO entry. 
+  */ 
+  fifo_byte_access = ((code & 0x06) || VDP_128K_SLOT()) ? 0 : 1;
+}
+
+/* Mega Drive VDP control port specific (MS compatibility mode) */
+void vdp_z80_ctrl_w(unsigned int data)
+{
+  switch (pending)
+  {
+    case 0:
+    {
+      /* Latch LSB */
+      addr_latch = data;
+
+      /* Set LSB pending flag */
+      pending = 1;
+      return;
+    }
+
+    case 1:
+    {
+      /* Update address and code registers */
+      addr = (addr & 0x1C000) | ((data & 0x3F) << 8) | addr_latch ;
+      code = ((code & 0x3C) | ((data >> 6) & 0x03));
+
+      if ((code & 0x03) == 0x02)
+      {
+        /* VDP register write */
+        vdp_reg_w(data & 0x1F, addr_latch, Z80.cycles);
+
+        /* Clear pending flag  */
+        pending = 0;
+        return;
+      }
+
+      /* Set Mode 5 pending flag  */
+      pending = (reg[1] & 4) >> 1;
+
+      if (!pending && !(code & 0x03))
+      {
+        /* Process VRAM read */
+        fifo[0] = vram[addr & 0x3FFF];
+
+        /* Increment address register */
+        addr = (addr + (reg[15] + 1)) & addr_mask;
+      }
+      return;
+    }
+
+    case 2:
+    {
+      /* Latch LSB */
+      addr_latch = data;
+
+      /* Set LSB pending flag */
+      pending = 3;
+      return;
+    }
+
+    case 3:
+    {
+      /* Clear pending flag  */
+      pending = 0;
+
+      /* Update address and code registers */
+      addr = (((addr_latch & 7) << 14) & addr_mask) | (addr & 0x3FFF);
+      code = ((code & 0x03) | ((addr_latch >> 2) & 0x3C));
+
+      /* Detect DMA operation (CD5 bit set) */
+      if (code & 0x20)
+      {
+        /* DMA should be enabled */
+        if (reg[1] & 0x10)
+        {
+          /* DMA type */
+          switch (reg[23] >> 6)
+          {
+            case 2:
+            {
+              /* DMA Fill */
+              dma_type = 2;
+
+              /* DMA is pending until next DATA port write */
+              dmafill = 1;
+
+              /* Set DMA Busy flag */
+              status |= 0x02;
+
+              /* DMA end cycle is not initialized yet (this prevents DMA Busy flag from being cleared on VDP status read) */
+              dma_endCycles = 0xffffffff;
+              break;
+            }
+
+            case 3:
+            {
+              /* DMA copy */
+              dma_type = 3;
+
+              /* DMA length */
+              dma_length = (reg[20] << 8) | reg[19];
+
+              /* Zero DMA length (pre-decrementing counter) */
+              if (!dma_length)
+              {
+                dma_length = 0x10000;
+              }
+
+              /* DMA source address */
+              dma_src = (reg[22] << 8) | reg[21];
+
+              /* Trigger DMA */
+              vdp_dma_update(Z80.cycles);
+              break;
+            }
+
+            default:
+            {
+              /* DMA from 68k bus does not work when Z80 is in control */
+              break;
+            }
+          }
+        }
+      }
+    }
+    return;
+  }
+}
+
+/* Master System & Game Gear VDP control port specific */
+void vdp_sms_ctrl_w(unsigned int data)
+{
+  if (pending == 0)
+  {
+    /* Update address register LSB */
+    addr = (addr & 0x3F00) | (data & 0xFF);
+
+    /* Latch LSB */
+    addr_latch = data;
+
+    /* Set LSB pending flag */
+    pending = 1;
+  }
+  else
+  {
+    /* Update address and code registers */
+    code = (data >> 6) & 3;
+    addr = (data << 8 | addr_latch) & 0x3FFF;
+
+    /* Clear pending flag  */
+    pending = 0;
+
+    if (code == 0)
+    {
+      /* Process VRAM read */
+      fifo[0] = vram[addr & 0x3FFF];
+
+      /* Increment address register */
+      addr = (addr + 1) & 0x3FFF;
+      return;
+    }
+
+    if (code == 2)
+    {
+      /* Save current VDP mode */
+      int mode, prev = (reg[0] & 0x06) | (reg[1] & 0x18);
+
+      /* Write VDP register 0-15 */
+      vdp_reg_w(data & 0x0F, addr_latch, Z80.cycles);
+
+      /* Check VDP mode changes */
+      mode = (reg[0] & 0x06) | (reg[1] & 0x18);
+      prev ^= mode;
+ 
+      if (prev)
+      {
+        /* Check for extended modes */
+        if (system_hw > SYSTEM_SMS)
+        {
+          int height;
+
+          if (mode == 0x0E) /* M1=0,M2=1,M3=1,M4=1 */
+          {
+            /* Mode 4 extended (240 lines) */
+            height = 240;
+
+            /* Update vertical counter max value */
+            vc_max = vc_table[3][vdp_pal];
+          }
+          else if (mode == 0x16) /* M1=1,M2=1,M3=0,M4=1 */
+          {
+            /* Mode 4 extended (224 lines) */
+            height = 224;
+
+            /* Update vertical counter max value */
+            vc_max = vc_table[1][vdp_pal];
+          }
+          else
+          {
+            /* Mode 4 default (224 lines) */
+            height = 192;
+
+            /* Default vertical counter max value */
+            vc_max = vc_table[0][vdp_pal];
+          }
+
+          /* viewport changes should be applied on next frame */
+          if (height != bitmap.viewport.h)
+          {
+            bitmap.viewport.changed |= 2;
+          }
+        }
+
+        /* Rendering mode */
+        render_bg = render_bg_modes[mode>>1];
+
+        /* Mode switching */
+        if (prev & 0x04)
+        {
+          int i;
+
+          if (mode & 0x04)
+          {
+            /* Mode 4 sprites */
+            parse_satb = parse_satb_m4;
+            render_obj = render_obj_m4;
+
+            /* force BG cache update */
+            bg_list_index = 0x200;
+            for (i=0;i<0x200;i++) 
+            {
+              bg_name_list[i] = i;
+              bg_name_dirty[i] = 0xFF;
+            }
+          }
+          else
+          {
+            /* TMS-mode sprites */
+            parse_satb = parse_satb_tms;
+            render_obj = render_obj_tms;
+
+            /* BG cache is not used */
+            bg_list_index = 0;
+          }
+
+          /* reinitialize palette */
+          for(i = 0; i < 0x20; i ++)
+          {
+            color_update_m4(i, *(uint16 *)&cram[i << 1]);
+          }
+          color_update_m4(0x40, *(uint16 *)&cram[(0x10 | (border & 0x0F)) << 1]);
+        }
+      }
+    }
+  }
+}
+
+/* SG-1000 VDP (TMS99xx) control port specific */
+void vdp_tms_ctrl_w(unsigned int data)
+{
+  if (pending == 0)
+  {
+    /* Latch LSB */
+    addr_latch = data;
+
+    /* Set LSB pending flag */
+    pending = 1;
+  }
+  else
+  {
+    /* Update address and code registers */
+    code = (data >> 6) & 3;
+    addr = (data << 8 | addr_latch) & 0x3FFF;
+
+    /* Clear pending flag  */
+    pending = 0;
+
+    if (code == 0)
+    {
+      /* Process VRAM read */
+      fifo[0] = vram[addr & 0x3FFF];
+
+      /* Increment address register */
+      addr = (addr + 1) & 0x3FFF;
+      return;
+    }
+
+    if (code & 2)
+    {
+      /* VDP register index (0-7) */
+      data &= 0x07;
+
+      /* Write VDP register */
+      vdp_reg_w(data, addr_latch, Z80.cycles);
+ 
+      /* Check VDP mode changes */
+      if (data < 2)
+      {
+        /* Rendering mode */
+        render_bg = render_bg_modes[((reg[0] & 0x02) | (reg[1] & 0x18)) >> 1];
+      }
+    }
+  }
+}
+
+  /*
+   * Status register
+   *
+   * Bits
+   * 0  NTSC(0)/PAL(1)
+   * 1  DMA Busy
+   * 2  During HBlank
+   * 3  During VBlank
+   * 4  0:1 even:odd field (interlaced modes only)
+   * 5  Sprite collision
+   * 6  Too many sprites per line
+   * 7  v interrupt occurred
+   * 8  Write FIFO full
+   * 9  Write FIFO empty
+   * 10 - 15  Open Bus
+   */
+unsigned int vdp_68k_ctrl_r(unsigned int cycles)
+{
+  unsigned int temp;
+
+  /* Cycle-accurate VDP status read (adjust CPU time with current instruction execution time) */
+  cycles += m68k_cycles();
+
+  /* Check if DMA Busy flag is set */
+  if (status & 2)
+  {
+    /* Check if DMA is finished */
+    if (!dma_length && (cycles >= dma_endCycles))
+    {
+      /* Clear DMA Busy flag */
+      status &= 0xFFFD;
+    }
+  }
+
+  /* Return VDP status */
+  temp = status;
+
+  /* Clear pending flag */
+  pending = 0;
+
+  /* Clear SOVR & SCOL flags */
+  status &= 0xFF9F;
+
+  /* Check if FIFO last entry read-out cycle has been reached */
+  if (cycles >= fifo_cycles[(fifo_idx + 3) & 3])
+  {
+    /* FIFO is empty */
+    temp |= 0x200;
+  }
+
+  /* Check if FIFO oldest entry read-out cycle is not yet reached */
+  else if (cycles < fifo_cycles[fifo_idx])
+  {
+    /* FIFO is full */
+    temp |= 0x100;
+  }
+
+  /* VBLANK flag is set when display is disabled */
+  if (!(reg[1] & 0x40))
+  {
+    temp |= 0x08;
+  }
+
+  /* Adjust cycle count relatively to start of line */
+  cycles -= mcycles_vdp;
+
+  /* Cycle-accurate VINT flag (Ex-Mutants, Tyrant / Mega-Lo-Mania, Marvel Land, Pacman 2 - New Adventures / Pac-Jr minigame) */
+  /* this allows VINT flag to be read just before vertical interrupt is being triggered */
+  if ((v_counter == bitmap.viewport.h) && (cycles >= vint_cycle))
+  {
+    /* check Z80 interrupt state to assure VINT has not already been triggered (and flag cleared) */
+    if (Z80.irq_state != ASSERT_LINE)
+    {
+      temp |= 0x80;
+    }
+  }
+
+  /* Cycle-accurate HBLANK flag (Sonic 3 & Sonic 2 "VS Modes", Bugs Bunny Double Trouble, Lemmings 2, Mega Turrican, V.R Troopers, Gouketsuji Ichizoku, Ultraverse Prime, ...) */
+  if ((cycles >= hblank_start_cycle) && (cycles < hblank_end_cycle))
+  {
+    temp |= 0x04;
+  }
+
+#ifdef LOGVDP
+  error("[%d(%d)][%d(%d)] VDP 68k status read -> 0x%x (0x%x) (%x)\n", v_counter, (v_counter + cycles/MCYCLES_PER_LINE)%lines_per_frame, cycles + mcycles_vdp, cycles%MCYCLES_PER_LINE, temp, status, m68k_get_reg(M68K_REG_PC));
+#endif
+  return (temp);
+}
+
+unsigned int vdp_z80_ctrl_r(unsigned int cycles)
+{
+  unsigned int temp;
+
+  /* Check if DMA busy flag is set (Mega Drive VDP specific) */
+  if (status & 2)
+  {
+    /* Check if DMA is finished */
+    if (!dma_length && (cycles >= dma_endCycles))
+    {
+      /* Clear DMA Busy flag */
+      status &= 0xFD;
+    }
+  }
+
+  /* Check if we are already on next line */
+  if ((cycles - mcycles_vdp) >= MCYCLES_PER_LINE)
+  {
+    /* check vertical position */
+    if (v_counter == bitmap.viewport.h)
+    {
+      /* update VCounter to indicate VINT flag has been cleared & VINT should not be triggered */
+      v_counter++;
+
+      /* cycle-accurate VINT flag (immediately cleared after being read) */
+      status |= 0x80;
+    }
+    else
+    {
+      /* update line counter */
+      int line = (v_counter + 1) % lines_per_frame;
+    
+      /* check if we are within active display range */
+      if ((line < bitmap.viewport.h) && !(work_ram[0x1ffb] & cart.special & HW_3D_GLASSES))
+      {
+        /* update VCounter to indicate next line has already been rendered */
+        v_counter = line;
+
+        /* render next line (cycle-accurate SCOL & SOVR flags) */
+        render_line(line);
+      }
+    }
+  }
+
+  /* Return VDP status */
+  temp = status;
+
+  /* Clear pending flag */
+  pending = 0;
+
+  /* Clear VINT, SOVR & SCOL flags */
+  status &= 0xFF1F;
+
+  /* Mega Drive VDP specific */
+  if (system_hw & SYSTEM_MD)
+  {
+    /* Display OFF: VBLANK flag is set */
+    if (!(reg[1] & 0x40))
+    {
+      temp |= 0x08;
+    }
+
+    /* HBLANK flag */
+    if ((cycles % MCYCLES_PER_LINE) < 588)
+    {
+      temp |= 0x04;
+    }
+  }
+  else if (reg[0] & 0x04)
+  {
+    /* Mode 4 unused bits (fixes PGA Tour Golf) */
+    temp |= 0x1F;
+  }
+
+  /* Cycle-accurate SCOL flag */
+  if ((temp & 0x20) && (v_counter == (spr_col >> 8)))
+  {
+    if (system_hw & SYSTEM_MD)
+    {
+      /* COL flag is set at HCount 0xFF on MD */
+      if ((cycles % MCYCLES_PER_LINE) < 105)
+      {
+        status |= 0x20;
+        temp &= ~0x20;
+      }
+    }
+    else
+    {
+      /* COL flag is set at the pixel it occurs */
+      uint8 hc = hctab[(cycles + SMS_CYCLE_OFFSET + 15) % MCYCLES_PER_LINE];
+      if ((hc < (spr_col & 0xff)) || (hc > 0xf3))
+      {
+        status |= 0x20;
+        temp &= ~0x20;
+      }
+    }
+  }
+
+  /* Clear HINT & VINT pending flags */
+  hint_pending = vint_pending = 0;
+
+  /* Clear Z80 interrupt */
+  Z80.irq_state = CLEAR_LINE;
+
+#ifdef LOGVDP
+  error("[%d(%d)][%d(%d)] VDP Z80 status read -> 0x%x (0x%x) (%x)\n", v_counter, (v_counter + (cycles - mcycles_vdp)/MCYCLES_PER_LINE)%lines_per_frame, cycles, cycles%MCYCLES_PER_LINE, temp, status, Z80.pc.w.l);
+#endif
+  return (temp);
+}
+
+/*--------------------------------------------------------------------------*/
+/* HV Counters                                                              */
+/*--------------------------------------------------------------------------*/
+
+unsigned int vdp_hvc_r(unsigned int cycles)
+{
+  int vc;
+  unsigned int data = hvc_latch;
+
+  /* Check if HVC latch is enabled */
+  if (data)
+  {
+    /* Mode 5: HV counters are frozen (cf. lightgun games, Sunset Riders logo) */
+    if (reg[1] & 0x04)
+    {
+#ifdef LOGVDP
+      error("[%d(%d)][%d(%d)] HVC latch read -> 0x%x (%x)\n", v_counter, (v_counter + (cycles - mcycles_vdp)/MCYCLES_PER_LINE)%lines_per_frame, cycles, cycles%MCYCLES_PER_LINE, data & 0xffff, m68k_get_reg(M68K_REG_PC));
+#endif
+      /* return latched HVC value */
+      return (data & 0xffff);
+    }
+    else
+    {
+      /* Mode 4: by default, VCounter runs normally & HCounter is frozen */
+      data &= 0xff;
+    }
+  }
+  else
+  {
+    /* Cycle-accurate HCounter (Striker, Mickey Mania, Skitchin, Road Rash I,II,III, Sonic 3D Blast...) */
+    data = hctab[cycles % MCYCLES_PER_LINE];
+  }
+
+  /* Cycle-accurate VCounter */
+  vc = v_counter;
+  if ((cycles - mcycles_vdp) >= MCYCLES_PER_LINE)
+  {
+    vc = (vc + 1) % lines_per_frame;
+  }
+
+  /* VCounter overflow */
+  if (vc > vc_max)
+  {
+    vc -= lines_per_frame;
+  }
+
+  /* Interlaced modes */
+  if (interlaced)
+  {
+    /* Interlace mode 2 (Sonic the Hedgehog 2, Combat Cars) */
+    vc <<= im2_flag;
+
+    /* Replace bit 0 with bit 8 */
+    vc = (vc & ~1) | ((vc >> 8) & 1);
+  }
+
+  /* return HCounter in LSB & VCounter in MSB */
+  data |= ((vc & 0xff) << 8);
+  
+#ifdef LOGVDP
+  error("[%d(%d)][%d(%d)] HVC read -> 0x%x (%x)\n", v_counter, (v_counter + (cycles - mcycles_vdp)/MCYCLES_PER_LINE)%lines_per_frame, cycles, cycles%MCYCLES_PER_LINE, data, m68k_get_reg(M68K_REG_PC));
+#endif
+  return (data);
+}
+
+
+/*--------------------------------------------------------------------------*/
+/* Active scanline redraw helpers & Test registers                          */
+/*--------------------------------------------------------------------------*/
+
+static int vdp_active_pixel_offset(unsigned int cycles)
+{
+  int offset = (int)(cycles - mcycles_vdp);
+  if (offset <= 860)
+  {
+    return 0;
+  }
+  if (reg[12] & 1)
+  {
+    return ((offset - 860) / 8) + 16;
+  }
+  return ((offset - 860) / 10) + 16;
+}
+
+static void vdp_redraw_active_line(unsigned int cycles)
+{
+  if ((int)v_counter != line_rendered)
+  {
+    line_rendered = -1;
+    return;
+  }
+  if ((v_counter < bitmap.viewport.h) && (reg[1] & 0x40))
+  {
+    int px = vdp_active_pixel_offset(cycles);
+    if (px < bitmap.viewport.w)
+    {
+      render_line_partial(v_counter, px);
+    }
+  }
+}
+
+static void vdp_sat_write_notify(uint32 sat_offset, uint32 cur_cycle)
+{
+  if ((reg[1] & 0x44) == 0x44)
+  {
+    int parse_line = -2;
+    if ((v_counter < (bitmap.viewport.h - 1)) && (satb_parsed_line == (int)v_counter))
+    {
+      parse_line = (int)v_counter;
+    }
+    else if ((v_counter == (lines_per_frame - 1)) && (satb_parsed_line == -1))
+    {
+      parse_line = -1;
+    }
+
+    if (parse_line >= -1)
+    {
+      int offset = (int)(cur_cycle - mcycles_vdp);
+      if (((sat_offset & 4) == 0) && (offset <= 650))
+      {
+        /* Modified Y/size/link in internal SAT cache while SP1 is scanning */
+        parse_satb(parse_line);
+      }
+      else if (offset < 3340)
+      {
+        /* Modified SAT cache after SP1 (Overdrive 2 textured cube) or attr/xpos before SP2 slot */
+        update_satb_m5(parse_line, offset, (int)(sat_offset >> 3));
+      }
+    }
+  }
+}
+
+void vdp_test_w(unsigned int data)
+{
+  if (system_hw & SYSTEM_MD)
+  {
+    uint16 prev = vdp_dbg;
+    vdp_dbg = data & 0xFFFF;
+
+    if (((prev ^ vdp_dbg) & 0x01C0) && (reg[1] & 0x04))
+    {
+      if ((int)v_counter == line_rendered)
+      {
+        if (v_counter < bitmap.viewport.h)
+        {
+          int px = vdp_active_pixel_offset(m68k.cycles);
+          if (px < bitmap.viewport.w)
+          {
+            render_line_partial(v_counter, px);
+          }
+        }
+      }
+      else
+      {
+        line_rendered = -1;
+      }
+    }
+  }
+#ifdef LOGERROR
+  error("Unused VDP Write 0x%x (%08x)\n", data, m68k_get_reg(M68K_REG_PC));
+#endif
+}
+
+
+/*--------------------------------------------------------------------------*/
+/* 68k interrupt handler (TODO: check how interrupts are handled in Mode 4) */
+/*--------------------------------------------------------------------------*/
+
+int vdp_68k_irq_ack(int int_level)
+{
+#ifdef LOGVDP
+  error("[%d(%d)][%d(%d)] INT Level %d ack (%x)\n", v_counter, (v_counter + (m68k.cycles - mcycles_vdp)/MCYCLES_PER_LINE)%lines_per_frame, m68k.cycles, m68k.cycles%MCYCLES_PER_LINE,int_level, m68k_get_reg(M68K_REG_PC));
+#endif
+
+  /* VINT has higher priority (Fatal Rewind) */
+  if (reg[1] & vint_pending)
+  {
+#ifdef LOGVDP
+    error("---> VINT cleared\n");
+#endif
+
+    /* Clear VINT pending flag */
+    vint_pending = 0;
+    status &= ~0x80;
+
+    /* Update IRQ status */
+    if (reg[0] & hint_pending)
+    {
+      m68k_set_irq(4);
+    }
+    else
+    {
+      m68k_set_irq(0);
+    }
+  }
+  else
+  {
+#ifdef LOGVDP
+    error("---> HINT cleared\n");
+#endif
+
+    /* Clear HINT pending flag */
+    hint_pending = 0;
+
+    /* Update IRQ status */
+    m68k_set_irq(0);
+  }
+
+  return M68K_INT_ACK_AUTOVECTOR;
+}
+
+
+/*--------------------------------------------------------------------------*/
+/* VDP registers update function                                            */
+/*--------------------------------------------------------------------------*/
+
+static void vdp_reg_w(unsigned int r, unsigned int d, unsigned int cycles)
+{
+  /* extended palette unlock key */
+  int key = ext_pal_key;
+  ext_pal_key = ((r == 0x1F) && (d == 0xA5));
+
+#ifdef LOGVDP
+  error("[%d(%d)][%d(%d)] VDP register %d write -> 0x%x (%x)\n", v_counter, (v_counter + (cycles - mcycles_vdp)/MCYCLES_PER_LINE)%lines_per_frame, cycles, cycles%MCYCLES_PER_LINE, r, d, m68k_get_reg(M68K_REG_PC));
+#endif
+
+  /* VDP registers #11 to #23 cannot be updated in Mode 4 (Captain Planet & Avengers, Bass Master Classic Pro Edition) */
+  if (!(reg[1] & 4) && (r > 10))
+  {
+    return;
+  }
+
+  switch(r)
+  {
+    case 0: /* CTRL #1 */
+    {
+      /* Look for changed bits */
+      r = d ^ reg[0];
+      reg[0] = d;
+
+      /* Line Interrupt */
+      if (r & hint_pending)
+      {
+        /* Update IRQ status */
+        if (reg[1] & vint_pending)
+        {
+          set_irq_line(6);
+        }
+        else if (d & 0x10)
+        {
+          set_irq_line_delay(4);
+        }
+        else
+        {
+          set_irq_line(0);
+        }
+      }
+
+      /* Left-most column blanking */
+      if (r & 0x20)
+      {
+        vdp_redraw_active_line(cycles);
+      }
+
+      /* Palette selection */
+      if (r & 0x04)
+      {
+        /* Mega Drive VDP only */
+        if (system_hw & SYSTEM_MD)
+        {
+          /* Reset color palette */
+          int i;
+          if (reg[1] & 0x04)
+          {
+            /* Mode 5 */
+            color_update_m5(0x00, *(uint16 *)&cram[border << 1]);
+            for (i = 1; i < 0x40; i++)
+            {
+              color_update_m5(i, *(uint16 *)&cram[i << 1]);
+            }
+          }
+          else
+          {
+            /* Mode 4 */
+            for (i = 0; i < 0x20; i++)
+            {
+              color_update_m4(i, *(uint16 *)&cram[i << 1]);
+            }
+            color_update_m4(0x40, *(uint16 *)&cram[(0x10 | (border & 0x0F)) << 1]);
+          }
+
+          if (((int)v_counter == line_rendered) && (v_counter < bitmap.viewport.h) && (cycles <= (mcycles_vdp + 860)))
+          {
+            remap_line(v_counter);
+          }
+        }
+      }
+
+      /* HVC latch (Sunset Riders, Lightgun games) */
+      if (r & 0x02)
+      {
+        /* Mega Drive VDP only */
+        if (system_hw & SYSTEM_MD)
+        {
+          /* Mode 5 only */
+          if (reg[1] & 0x04)
+          {
+            if (d & 0x02)
+            {
+              /* Latch current HVC */
+              hvc_latch = vdp_hvc_r(cycles) | 0x10000;
+            }
+            else
+            {
+              /* Free-running HVC */
+              hvc_latch = 0;
+            }
+          }
+        }
+      }
+      break;
+    }
+
+    case 1: /* CTRL #2 */
+    {
+      /* Look for changed bits */
+      r = d ^ reg[1];
+      reg[1] = d;
+
+      /* 4K/16K address decoding */
+      if (r & 0x80)
+      {
+        /* original TMS99xx hardware only (fixes Magical Kid Wiz) */
+        if (system_hw == SYSTEM_SG)
+        {
+          int i;
+          
+          /* make temporary copy of 16KB VRAM */
+          memcpy(vram + 0x4000, vram, 0x4000);
+
+          /* re-arrange 16KB VRAM address decoding */
+          if (d & 0x80)
+          {
+            /* 4K->16K address decoding */
+            for (i=0; i<0x4000; i+=2)
+            {
+              *(uint16 *)(vram + ((i & 0x203F) | ((i << 6) & 0x1000) | ((i >> 1) & 0xFC0))) = *(uint16 *)(vram + 0x4000 + i);
+            }
+          }
+          else
+          {
+            /* 16K->4K address decoding */
+            for (i=0; i<0x4000; i+=2)
+            {
+              *(uint16 *)(vram + ((i & 0x203F) | ((i >> 6) & 0x40) | ((i << 1) & 0x1F80))) = *(uint16 *)(vram + 0x4000 + i);
+            }
+          }
+        }
+      }
+
+      /* Display status (modified during active display) */
+      if ((r & 0x40) && (v_counter < bitmap.viewport.h))
+      {
+        /* Cycle offset vs HBLANK */
+        int offset = cycles - mcycles_vdp;
+        if (offset <= 860)
+        {
+          /* Sprite rendering is limited if display was disabled during HBLANK (Mickey Mania 3d level, Overdrive Demo) */
+          if (d & 0x40)
+          {
+            /* NB: This is not 100% accurate. On real hardware, the maximal number of rendered sprites pixels */
+            /* for the current line (normally 256 or 320 pixels) but also the maximal number of pre-processed */
+            /* sprites for the next line (normally 64 or 80 sprites) are both reduced depending on the amount */
+            /* of cycles spent with display disabled. Here we only reduce them by a fixed amount when display */
+            /* has been reenabled after a specific point within HBLANK. */
+            if (offset > 360)
+            {
+              max_sprite_pixels = 128;
+            }
+          }
+
+          /* Redraw entire line (Legend of Galahad, Lemmings 2, Formula One, Kawasaki Super Bike, Deadly Moves,...) */
+          render_line(v_counter);
+
+          /* Restore default */
+          max_sprite_pixels = 256 + ((reg[12] & 1) << 6);
+        }
+        else if (system_hw & SYSTEM_MD)
+        {
+          /* Active pixel offset  */
+          if (reg[12] & 1)
+          {
+            /* dot clock = MCLK / 8 */
+            offset = ((offset - 860) / 8) + 16;
+          }
+          else
+          {
+            /* dot clock = MCLK / 10 */
+            offset = ((offset - 860) / 10) + 16;
+          }
+
+          /* Line is partially blanked (Nigel Mansell's World Championship Racing , Ren & Stimpy Show, ...) */
+          if (offset < bitmap.viewport.w)
+          {
+            if (d & 0x40)
+            {
+              if ((int)v_counter == line_rendered)
+              {
+                render_line_partial(v_counter, offset);
+                if ((v_counter < (bitmap.viewport.h - 1)) && (satb_parsed_line != (int)v_counter))
+                {
+                  parse_satb(v_counter);
+                }
+              }
+              else
+              {
+                render_line(v_counter);
+                blank_line(v_counter, 0, offset);
+              }
+            }
+            else
+            {
+              blank_line(v_counter, offset, bitmap.viewport.w - offset);
+            }
+          }
+        }
+      }
+
+      /* Frame Interrupt */
+      if (r & vint_pending)
+      {
+        /* Update IRQ status */
+        if (d & 0x20) 
+        {
+          set_irq_line_delay(6);
+        }
+        else if (reg[0] & hint_pending)
+        {
+          set_irq_line(4);
+        }
+        else
+        {
+          set_irq_line(0);
+        }
+      }
+
+      /* Active display height */
+      if (r & 0x08)
+      {
+        /* Mega Drive VDP only */
+        if (system_hw & SYSTEM_MD)
+        {
+          /* Mode 5 only */
+          if (d & 0x04)
+          {
+            /* Changes should be applied on next frame */
+            bitmap.viewport.changed |= 2;
+
+            /* Update vertical counter max value */
+            vc_max = vc_table[(d >> 2) & 3][vdp_pal];
+          }
+        }
+      }
+
+      /* Rendering mode */
+      if (r & 0x04)
+      {
+        /* Mega Drive VDP only */
+        if (system_hw & SYSTEM_MD)
+        {
+          int i, j;
+          uint8 temp[0x400];
+
+          if (d & 0x04)
+          {
+            /* 16K->64K address decoding */
+            for (i=0; i<0x4000; i+=0x400)
+            {
+              /* make temporary copy of 1KB VRAM chunk */
+              memcpy(temp, vram + i, 0x400);
+
+              /* re-arrange VRAM addressing (first and last words are unchanged) */
+              for (j=2; j<0x3fe; j+=2)
+              {
+                *(uint16 *)(vram + i + ((j << 1) & 0x3FC) + ((j >> 8) & 0x02)) = *(uint16 *)(temp + j);
+              }
+            }
+
+            /* Mode 5 rendering */
+            update_bg_pattern_cache = update_bg_pattern_cache_m5;
+            if (im2_flag)
+            {
+              parse_satb = parse_satb_m5_im2;
+              render_bg = (reg[11] & 0x04) ? render_bg_m5_im2_vs : render_bg_m5_im2;
+              render_obj = (reg[12] & 0x08) ? render_obj_m5_im2_ste : render_obj_m5_im2;
+            }
+            else
+            {
+              parse_satb = parse_satb_m5;
+              render_bg = (reg[11] & 0x04) ? (config.enhanced_vscroll ? render_bg_m5_vs_enhanced : render_bg_m5_vs) : render_bg_m5;
+              render_obj = (reg[12] & 0x08) ? render_obj_m5_ste : render_obj_m5;
+            }
+
+            /* Reset color palette */
+            color_update_m5(0x00, *(uint16 *)&cram[border << 1]);
+            for (i = 1; i < 0x40; i++)
+            {
+              color_update_m5(i, *(uint16 *)&cram[i << 1]);
+            }
+
+            /* Mode 5 bus access */
+            vdp_68k_data_w = vdp_68k_data_w_m5;
+            vdp_z80_data_w = vdp_z80_data_w_m5;
+            vdp_68k_data_r = vdp_68k_data_r_m5;
+            vdp_z80_data_r = vdp_z80_data_r_m5;
+
+            /* Clear HVC latched value */
+            hvc_latch = 0;
+
+            /* Check if HVC latch bit is set */
+            if (reg[0] & 0x02)
+            {
+              /* Latch current HVC */
+              hvc_latch = vdp_hvc_r(cycles) | 0x10000;
+            }
+
+            /* max tiles to invalidate */
+            bg_list_index = 0x800;
+          }
+          else
+          {
+            /* 64K->16K address decoding */
+            for (i=0; i<0x4000; i+=0x400)
+            {
+              /* make temporary copy of 1KB VRAM chunk */
+              memcpy(temp, vram + i, 0x400);
+
+              /* re-arrange VRAM addressing (first and last words are unchanged) */
+              for (j=2; j<0x3fe; j+=2)
+              {
+                *(uint16 *)(vram + i + ((j >> 1) & 0x1FE) + ((j << 8) & 0x200)) = *(uint16 *)(temp + j);
+              }
+            }
+
+            /* Mode 4 rendering */
+            parse_satb = parse_satb_m4;
+            update_bg_pattern_cache = update_bg_pattern_cache_m4;
+            render_bg = render_bg_m4;
+            render_obj = render_obj_m4;
+
+            /* Reset color palette */
+            for (i = 0; i < 0x20; i++)
+            {
+              color_update_m4(i, *(uint16 *)&cram[i << 1]);
+            }
+            color_update_m4(0x40, *(uint16 *)&cram[(0x10 | (border & 0x0F)) << 1]);
+
+            /* Mode 4 bus access */
+            vdp_68k_data_w = vdp_68k_data_w_m4;
+            vdp_z80_data_w = vdp_z80_data_w_m4;
+            vdp_68k_data_r = vdp_68k_data_r_m4;
+            vdp_z80_data_r = vdp_z80_data_r_m4;
+
+            /* Latch current HVC */
+            hvc_latch = vdp_hvc_r(cycles) | 0x10000;
+
+            /* max tiles to invalidate */
+            bg_list_index = 0x200;
+          }
+
+          /* Invalidate pattern cache */
+          for (i=0;i<bg_list_index;i++) 
+          {
+            bg_name_list[i] = i;
+            bg_name_dirty[i] = 0xFF;
+          }
+
+          /* Update vertical counter max value */
+          vc_max = vc_table[(d >> 2) & 3][vdp_pal];
+
+          /* Display height change should be applied on next frame */
+          bitmap.viewport.changed |= 2; 
+        }
+        else
+        {
+          /* No effect (cleared to avoid mode 5 detection elsewhere) */
+          reg[1] &= ~0x04;
+        }
+      }
+
+      /* 64K/128K VRAM mode */
+      if (EXT_VRAM_128K)
+      {
+        vdp_vram_mode_update();
+      }
+      fifo_byte_access = ((code & 0x06) || VDP_128K_SLOT()) ? 0 : 1;
+      break;
+    }
+
+    case 2: /* Plane A Name Table Base */
+    {
+      uint32 prev = ntab;
+      reg[2] = d;
+      ntab = ((d << 10) & 0x1E000) & vram_mask;
+
+      /* Plane A Name Table Base changed during HBLANK or active scanline */
+      if (ntab != prev)
+      {
+        if ((v_counter < bitmap.viewport.h) && (reg[1] & 0x40) && (cycles <= (mcycles_vdp + 860)))
+        {
+          render_line(v_counter);
+        }
+        else
+        {
+          vdp_redraw_active_line(cycles);
+        }
+      }
+      break;
+    }
+
+    case 3: /* Window Plane Name Table Base */
+    {
+      uint32 prev = ntwb;
+      reg[3] = d;
+      if (reg[12] & 0x01)
+      {
+        ntwb = ((d << 10) & 0x1F000) & vram_mask;
+      }
+      else
+      {
+        ntwb = ((d << 10) & 0x1F800) & vram_mask;
+      }
+
+      /* Window Plane Name Table Base changed during HBLANK or active scanline */
+      if (ntwb != prev)
+      {
+        if ((v_counter < bitmap.viewport.h) && (reg[1] & 0x40) && (cycles <= (mcycles_vdp + 860)))
+        {
+          render_line(v_counter);
+        }
+        else
+        {
+          vdp_redraw_active_line(cycles);
+        }
+      }
+      break;
+    }
+
+    case 4: /* Plane B Name Table Base */
+    {
+      uint32 prev = ntbb;
+      reg[4] = d;
+      ntbb = ((d << 13) & 0x1E000) & vram_mask;
+
+      /* Plane B Name Table Base changed during HBLANK (Adventures of Batman & Robin) or active scanline */
+      if (ntbb != prev)
+      {
+        if ((v_counter < bitmap.viewport.h) && (reg[1] & 0x40) && (cycles <= (mcycles_vdp + 860)))
+        {
+          render_line(v_counter);
+        }
+        else
+        {
+          vdp_redraw_active_line(cycles);
+        }
+      }
+
+      break;
+    }
+
+    case 5: /* Sprite Attribute Table Base */
+    {
+      uint32 prev = satb;
+      reg[5] = d;
+      satb = (d << 9) & sat_base_mask;
+
+      /* Sprite Attribute Table Base changed during HBLANK (Madoh Monogatari I) or active scanline */
+      if ((v_counter < bitmap.viewport.h) && (reg[1] & 0x40))
+      {
+        if (cycles <= (mcycles_vdp + 860))
+        {
+          /* re-parse sprites for next line */
+          parse_satb(v_counter);
+        }
+        else if ((satb != prev) && (v_counter < (bitmap.viewport.h - 1)) && (satb_parsed_line == (int)v_counter))
+        {
+          /* update remaining SP2 sprite slots for next line from new SAT base (keeping internal SAT cache) */
+          update_satb_m5(v_counter, (int)(cycles - mcycles_vdp), -1);
+        }
+      }
+      else if ((satb != prev) && (v_counter == (lines_per_frame - 1)) && (reg[1] & 0x40) && (satb_parsed_line == -1))
+      {
+        if (cycles <= (mcycles_vdp + 860))
+        {
+          parse_satb(-1);
+        }
+        else
+        {
+          update_satb_m5(-1, (int)(cycles - mcycles_vdp), -1);
+        }
+      }
+      break;
+    }
+
+    case 7: /* Backdrop color */
+    {
+      reg[7] = d;
+
+      /* Check if backdrop color changed */
+      d &= 0x3F;
+
+      if (d != border)
+      {
+        /* Update backdrop color */
+        border = d;
+
+        /* Reset palette entry */
+        if ((reg[1] & 4) && EXT_PAL_ACTIVE())
+        {
+          color_update_ext(0x00, cram_ext[d]);
+        }
+        else if (reg[1] & 4)
+        {
+          /* Mode 5 */
+          color_update_m5(0x00, *(uint16 *)&cram[d << 1]);
+        }
+        else
+        {
+          /* Mode 4 */
+          color_update_m4(0x40, *(uint16 *)&cram[(0x10 | (d & 0x0F)) << 1]);
+        }
+
+        /* Backdrop color modified during HBLANK (Road Rash 1,2,3)*/
+        if (v_counter < bitmap.viewport.h)
+        {
+          if (cycles <= (mcycles_vdp + 860))
+          {
+            /* remap entire line */
+            remap_line(v_counter);
+          }
+          else if ((vdp_dbg & 0x01C0) && ((int)v_counter == line_rendered))
+          {
+            int px = vdp_active_pixel_offset(cycles);
+            if (px < bitmap.viewport.w)
+            {
+              remap_line_partial(v_counter, px);
+            }
+          }
+        }
+      }
+      break;
+    }
+
+    case 8:   /* Horizontal Scroll (Mode 4 only) */
+    {
+      /* H-Scroll is latched at HCount 0xF3, HCount 0xF6 on MD */
+      /* Line starts at HCount 0xF4, HCount 0xF6 on MD */
+      if (system_hw < SYSTEM_MD)
+      {
+        cycles = cycles + 15;
+      }
+
+      /* Check if H-Scroll has already been latched */
+      if ((cycles - mcycles_vdp) >= MCYCLES_PER_LINE)
+      {
+        /* update line counter */
+        int line = (v_counter + 1) % lines_per_frame;
+
+        /* check if we are within active display range */
+        if ((line < bitmap.viewport.h) && !(work_ram[0x1ffb] & cart.special & HW_3D_GLASSES))
+        {
+          /* update VCounter to indicate next line has already been rendered */
+          v_counter = line;
+
+          /* render next line before updating H-Scroll */
+          render_line(line);
+        }
+      }
+
+      reg[8] = d;
+      break;
+    }
+
+    case 11:  /* CTRL #3 */
+    {
+      reg[11] = d;
+
+      /* Horizontal scrolling mode */
+      hscroll_mask = hscroll_mask_table[d & 0x03];
+
+      /* Vertical Scrolling mode */
+      if (d & 0x04)
+      {
+        render_bg = im2_flag ? render_bg_m5_im2_vs : (config.enhanced_vscroll ? render_bg_m5_vs_enhanced : render_bg_m5_vs);
+      }
+      else
+      {
+        render_bg = im2_flag ? render_bg_m5_im2 : render_bg_m5;
+      }
+
+      /* Scroll mode is latched: a change applies to the next line (Toy Story, 1st level) */
+      break;
+    }
+
+    case 12:  /* CTRL #4 */
+    {
+      /* Look for changed bits */
+      r = d ^ reg[12];
+      reg[12] = d;
+
+      /* Shadow & Highlight mode */
+      if (r & 0x08)
+      {
+        /* Reset color palette */
+        if (EXT_PAL_ACTIVE())
+        {
+          cram_ext_refresh();
+        }
+        else
+        {
+          int i;
+          color_update_m5(0x00, *(uint16 *)&cram[border << 1]);
+          for (i = 1; i < 0x40; i++)
+          {
+            color_update_m5(i, *(uint16 *)&cram[i << 1]);
+          }
+        }
+
+        /* Update sprite rendering function */
+        if (d & 0x08)
+        {
+          render_obj = im2_flag ? render_obj_m5_im2_ste : render_obj_m5_ste;
+        }
+        else
+        {
+          render_obj = im2_flag ? render_obj_m5_im2 : render_obj_m5;
+        }
+
+        if (((int)v_counter == line_rendered) && (v_counter < bitmap.viewport.h))
+        {
+          int px = vdp_active_pixel_offset(cycles);
+          if (px < bitmap.viewport.w)
+          {
+            render_line_partial(v_counter, px);
+          }
+        }
+      }
+
+      /* Interlaced modes */
+      if (r & 0x06)
+      {
+        /* changes should be applied on next frame */
+        bitmap.viewport.changed |= 2;
+      }
+
+      /* Active display width */
+      if (r & 0x01)
+      {
+        if (d & 0x01)
+        {
+          /* Update display-dependant registers */
+          ntwb = ((reg[3] << 10) & 0x1F000) & vram_mask;
+          sat_base_mask = (ext_obj & 1 ? 0x1F800 : 0x1FC00) & vram_mask;
+          satb = (reg[5] << 9) & sat_base_mask;
+          sat_addr_mask = (ext_obj & 1) ? 0x07FF : 0x03FF;
+
+          /* Update HC table */
+          hctab = cycle2hc40;
+
+          /* Update clipping */
+          window_clip(reg[17], 1);
+
+          /* Update max sprite pixels per line*/
+          max_sprite_pixels = 320;
+
+          /* FIFO access slots timings */
+          fifo_timing = (int *)fifo_timing_h40;
+
+          /* VINT timing */
+          vint_cycle = VINT_H40_MCYCLE;
+
+          /* HBLANK flag timings */
+          hblank_start_cycle = HBLANK_H40_START_MCYCLE;
+          hblank_end_cycle = HBLANK_H40_END_MCYCLE;
+        }
+        else
+        {
+          /* Update display-dependant registers */
+          ntwb = ((reg[3] << 10) & 0x1F800) & vram_mask;
+          sat_base_mask = (ext_obj & 1 ? 0x1F800 : 0x1FE00) & vram_mask;
+          satb = (reg[5] << 9) & sat_base_mask;
+          sat_addr_mask = (ext_obj & 1) ? 0x07FF : 0x01FF;
+
+          /* Update HC table */
+          hctab = cycle2hc32;
+
+          /* Update clipping */
+          window_clip(reg[17], 0);
+
+          /* Update max sprite pixels per line*/
+          max_sprite_pixels = 256;
+
+          /* FIFO access slots timings */
+          fifo_timing = (int *)fifo_timing_h32;
+
+          /* VINT timing */
+          vint_cycle = VINT_H32_MCYCLE;
+
+          /* HBLANK flag timings */
+          hblank_start_cycle = HBLANK_H32_START_MCYCLE;
+          hblank_end_cycle = HBLANK_H32_END_MCYCLE;
+        }
+
+        /* Active screen width modified during VBLANK will be applied on upcoming frame */
+        if (v_counter >= bitmap.viewport.h)
+        {
+          bitmap.viewport.w = max_sprite_pixels;
+        }
+
+        /* Allow active screen width to be modified during first 3 lines (Bugs Bunny in Double Trouble) */
+        else if (v_counter <= 2)
+        {
+          int i;
+          bitmap.viewport.w = max_sprite_pixels;
+
+          /* Redraw lines */
+          for (i=0; i<=v_counter; i++)
+          {
+            render_line(i);
+          }
+        }
+        else
+        {
+          /* Screen width changes during active display (Golden Axe 3 intro, Ultraverse Prime) */
+          /* should be applied on next frame since backend rendered framebuffer width is fixed */
+          /* and can not be modified mid-frame. This is not 100% accurate but games generally  */
+          /* do this when the screen is blanked so it is likely unnoticeable. */
+          bitmap.viewport.changed |= 2;
+        }
+      }
+      break;
+    }
+
+    case 13: /* HScroll Base Address */
+    {
+      uint32 prev = hscb;
+      reg[13] = d;
+      hscb = ((d << 10) & 0x1FC00) & vram_mask;
+
+      if ((hscb != prev) && (cycles <= (mcycles_vdp + 860)))
+      {
+        vdp_redraw_active_line(cycles);
+      }
+      break;
+    }
+
+    case 6: /* Sprite Pattern Base (only used in 128K mode) */
+    {
+      uint8 prev = reg[6];
+      reg[6] = d;
+      bg_cache_update();
+      if (VRAM_128K_ACTIVE() && ((prev ^ d) & 0x20))
+      {
+        vdp_redraw_active_line(cycles);
+      }
+      break;
+    }
+
+    case 14: /* Plane A & B Pattern Base (only used in 128K mode) */
+    {
+      uint8 prev = reg[14];
+      reg[14] = d;
+      bg_cache_update();
+      if (VRAM_128K_ACTIVE() && ((prev ^ d) & 0x11))
+      {
+        vdp_redraw_active_line(cycles);
+      }
+      break;
+    }
+
+    case 0x19: /* Palette bank of a group of 64 tiles: d7 = plane B, d6-d2 = group, d1-d0 = bank */
+    {
+      reg[r] = d;
+      if (EXT_COLOR && key)
+      {
+        ext_bg_bank[((d >> 2) & 31) | ((d & 0x80) >> 2)] = d & 3;
+      }
+      break;
+    }
+
+    case 0x18: /* Merge short dithers (homebrew extension): d0 = plane B, d1 = plane A, d2 = sprites */
+    {
+      reg[r] = d;
+      if (key && (d < 16)) ext_tramas = d; /* d3: also merge meshes seen through a layer (Smart rule) */
+      break;
+    }
+
+    case 0x1A: /* 256 sprites and sprite palette banks enable (homebrew extension) */
+    {
+      reg[r] = d;
+      if (EXT_COLOR && key && (d < 8) && (d != ext_obj))
+      {
+        ext_obj = d;
+        vdp_update_bases();
+      }
+      break;
+    }
+
+    case 0x1B: /* Fast 68k->VDP DMA enable (homebrew extension) */
+    {
+      reg[r] = d;
+      if (key && (d < 2)) ext_dma_fast = d;
+      break;
+    }
+
+    case 0x1C: /* 512KB Work-RAM and 64KB Z80 RAM enable (homebrew extension) */
+    case 0x1D:
+    {
+      reg[r] = d;
+      if (key && (d < 2))
+      {
+        unsigned int bit = (r == 0x1C) ? 1 : 2;
+        ext_ram_map((ext_ram_unlock & ~bit) | (d ? bit : 0));
+      }
+      break;
+    }
+
+    case 0x1E: /* Extended palette control (homebrew extension) */
+    {
+      reg[0x1E] = d;
+
+      /* Some games write random data to unused registers: value is only taken in account if */
+      /* unused bits are zero and if $A5 has been written to register $1F immediately before */
+      if (EXT_COLOR && key && (d < 32)) { ext_8bpp = d >> 4; ext_pal_md = (d >> 3) & 1; d &= 7; }
+      else d = ext_pal;
+      if (d != ext_pal)
+      {
+        int i;
+
+        /* convert current palette when extended palette is being enabled */
+        if (!ext_pal)
+        {
+          for (i = 0; i < 0x40; i++)
+          {
+            uint16 c15 = EXPAND_CRAM(*(uint16 *)&cram[i << 1]);
+            cram_ext[i] = c15;
+            /* extra banks retain their contents when bits are cleared and re-enabled */
+            if (!ext_pal_init)
+            {
+              cram_ext[i + 0x40] = c15;
+              cram_ext[i + 0x80] = c15;
+              cram_ext[i + 0xC0] = c15;
+            }
+          }
+          ext_pal_init = 1;
+        }
+        ext_pal = d;
+        cram_ext_refresh();
+      }
+      break;
+    }
+
+    case 16: /* Playfield size */
+    {
+      uint8 prev_shift = playfield_shift;
+      uint8 prev_col = playfield_col_mask;
+      uint16 prev_row = playfield_row_mask;
+      int hsize = d & 3;
+      int vsize = (d >> 4) & 3;
+
+      reg[16] = d;
+      playfield_shift = shift_table[hsize];
+      playfield_col_mask = col_mask_table[hsize];
+      if (hsize == 2)
+      {
+        /* Illegal 32x1 cell mode (core/vdp.vhd: vscroll_mask = 0x007) */
+        playfield_row_mask = 0x007;
+      }
+      else if (hsize == 3)
+      {
+        /* VSIZE is limited to 32 cells when HSIZE is 128 cells */
+        playfield_row_mask = 0x0FF;
+      }
+      else if ((hsize == 1) && (vsize == 3))
+      {
+        /* VSIZE is limited to 64 cells when HSIZE is 64 cells */
+        playfield_row_mask = 0x1FF;
+      }
+      else
+      {
+        playfield_row_mask = row_mask_table[vsize];
+      }
+
+      if ((playfield_shift != prev_shift) || (playfield_col_mask != prev_col) || (playfield_row_mask != prev_row))
+      {
+        vdp_redraw_active_line(cycles);
+      }
+      break;
+    }
+
+    case 17: /* Window/Plane A vertical clipping */
+    {
+      reg[17] = d;
+      window_clip(d, reg[12] & 1);
+      break;
+    }
+
+    case 18: /* Window/Plane A horizontal split line */
+    {
+      uint8 prev = reg[18];
+      reg[18] = d;
+      if (((prev ^ d) & 0x9F) && (cycles <= (mcycles_vdp + 860)))
+      {
+        vdp_redraw_active_line(cycles);
+      }
+      break;
+    }
+
+    default:
+    {
+      reg[r] = d;
+      break;
+    }
+  }
+}
+
+/*--------------------------------------------------------------------------*/
+/* 128K VRAM extension                                                      */
+/*--------------------------------------------------------------------------*/
+
+/* update base addresses of VDP tables from current registers */
+static void vdp_update_bases(void)
+{
+  int h40 = reg[12] & 1;
+  sat_base_mask = ((ext_obj & 1) ? 0x1F800 : h40 ? 0x1FC00 : 0x1FE00) & vram_mask;
+  sat_addr_mask = (ext_obj & 1) ? 0x07FF : h40 ? 0x03FF : 0x01FF;
+  ntab = ((reg[2] << 10) & 0x1E000) & vram_mask;
+  ntwb = ((reg[3] << 10) & (h40 ? 0x1F000 : 0x1F800)) & vram_mask;
+  ntbb = ((reg[4] << 13) & 0x1E000) & vram_mask;
+  satb = (reg[5] << 9) & sat_base_mask;
+  hscb = ((reg[13] << 10) & 0x1FC00) & vram_mask;
+  bg_cache_update();
+}
+
+/* In 64K mode, bytes are stored sequentially in 1st VRAM chip. In 128K mode, each chip holds */
+/* one byte of every word: VRAM content is therefore re-arranged when mode is being changed.  */
+/* 64K mode : vram[$00000-$0FFFF]= 1st chip (linear 64K addresses), vram[$10000-$1FFFF]= 2nd chip (raw) */
+/* 128K mode: vram[$00000-$1FFFF]= linear 128K addresses */
+#define VRAM_CHIP_ADDR_64K(a)  ((((a) & 0x3FC) << 6) | (((a) >> 8) & 0xFC) | ((a) & 0x03))
+#define VRAM_CHIP_ADDR_128K(a) ((((a) & 0x3FC) << 6) | (((a) >> 9) & 0xFE) | (((a) >> 1) & 0x01))
+
+static void vdp_vram_mode_update(void)
+{
+  uint32 mask = (EXT_VRAM_128K && (system_hw & SYSTEM_MD) && ((reg[1] & 0x84) == 0x84)) ? 0x1FFFF : 0xFFFF;
+
+  if (mask != vram_mask)
+  {
+    static uint8 chip[2][0x10000];
+    int i;
+
+    if (mask > 0xFFFF)
+    {
+      /* 64K -> 128K */
+      for (i = 0; i < 0x10000; i++)
+      {
+        chip[0][VRAM_CHIP_ADDR_64K(i)] = READ_BYTE(vram, i ^ 1);
+      }
+      memcpy(chip[1], vram + 0x10000, 0x10000);
+      for (i = 0; i < 0x20000; i += 2)
+      {
+        int a = VRAM_CHIP_ADDR_128K(i);
+        WRITE_BYTE(vram, i, chip[1][a]);
+        WRITE_BYTE(vram, i + 1, chip[0][a]);
+      }
+    }
+    else
+    {
+      /* 128K -> 64K */
+      for (i = 0; i < 0x20000; i += 2)
+      {
+        int a = VRAM_CHIP_ADDR_128K(i);
+        chip[1][a] = READ_BYTE(vram, i);
+        chip[0][a] = READ_BYTE(vram, i + 1);
+      }
+      memcpy(vram + 0x10000, chip[1], 0x10000);
+      for (i = 0; i < 0x10000; i++)
+      {
+        WRITE_BYTE(vram, i ^ 1, chip[0][VRAM_CHIP_ADDR_64K(i)]);
+      }
+    }
+
+    vram_mask = mask;
+    fifo_byte_access = ((code & 0x06) || VDP_128K_SLOT()) ? 0 : 1;
+    vdp_update_bases();
+
+    /* invalidate whole pattern cache */
+    if (reg[1] & 0x04)
+    {
+      bg_list_index = (mask + 1) >> 5;
+      for (i = 0; i < bg_list_index; i++)
+      {
+        bg_name_list[i] = i;
+        bg_name_dirty[i] = 0xFF;
+      }
+    }
+  }
+}
+
+/* called when extensions configuration has been modified (applied on next reset for memory sizes) */
+void vdp_ext_config_update(void)
+{
+  render_palette_update();
+  if ((system_hw & SYSTEM_MD) && (reg[1] & 0x04))
+  {
+    int i;
+    if (EXT_PAL_ACTIVE())
+    {
+      cram_ext_refresh();
+      return;
+    }
+    color_update_m5(0x00, *(uint16 *)&cram[border << 1]);
+    for (i = 1; i < 0x40; i++)
+    {
+      color_update_m5(i, *(uint16 *)&cram[i << 1]);
+    }
+  }
+}
+
+/* additional context (appended to standard savestates) */
+int vdp_ext_context_save(uint8 *state)
+{
+  int bufferptr = 0;
+  uint8 flags = (ext_pal_init ? 1 : 0) | (ext_dma_fast << 1) | (ext_obj << 2) | ((ext_tramas & 7) << 5); /* bits 2-4: sprites and tile banks; */ /* bit 1: fast DMA (same savestate size as before) */
+  int i;
+  /* tile group banks use the free bit of each 15-bit color (same savestate size) */
+  uint16 tmp[0x100];
+  for (i = 0; i < 0x100; i++)
+  {
+    tmp[i] = (cram_ext[i] & 0x7FFF) | ((i < 128) ? (((ext_bg_bank[i >> 1] ^ ((i < 64) ? 2 : 0)) >> (i & 1)) & 1) << 15 : 0);
+  }
+  if (ext_tramas & 8) tmp[128] |= 0x8000; /* free bit, older versions ignore it */
+  save_param(vram + 0x10000, 0x10000);
+  save_param(tmp, sizeof(tmp));
+  { uint8 pal = ext_pal | (ext_pal_md << 3) | (ext_8bpp << 4); save_param(&pal, sizeof(pal)); }
+  save_param(&flags, sizeof(flags));
+  save_param(&vram_mask, sizeof(vram_mask));
+  save_param(&addr, sizeof(addr));
+  save_param(&addr_latch, sizeof(addr_latch));
+  return bufferptr;
+}
+
+int vdp_ext_context_load(uint8 *state)
+{
+  int i, bufferptr = 0;
+  load_param(vram + 0x10000, 0x10000);
+  load_param(cram_ext, sizeof(cram_ext));
+  i = (cram_ext[128] & 0x8000) ? 8 : 0;
+  ext_tramas = i;
+  memset(ext_bg_bank, 2, 32);
+  memset(ext_bg_bank + 32, 0, 32);
+  for (i = 0; i < 0x100; i++)
+  {
+    if ((i < 128) && (cram_ext[i] & 0x8000)) ext_bg_bank[i >> 1] ^= 1 << (i & 1);
+    cram_ext[i] &= 0x7FFF;
+  }
+  load_param(&ext_pal, sizeof(ext_pal));
+  load_param(&ext_pal_init, sizeof(ext_pal_init));
+  ext_pal_md = EXT_COLOR ? ((ext_pal >> 3) & 1) : 0;
+  ext_8bpp = EXT_COLOR ? ((ext_pal >> 4) & 1) : 0;
+  ext_pal = EXT_COLOR ? (ext_pal & 7) : 0;
+  ext_dma_fast = (ext_pal_init >> 1) & 1;
+  ext_tramas   = (ext_tramas & 8) | ((ext_pal_init >> 5) & 7);
+  ext_obj = EXT_COLOR ? ((ext_pal_init >> 2) & 7) : 0;
+  /* second half of the internal sprite table is not saved */
+  if (ext_obj & 1) memcpy(sat + 0x400, vram + ((((reg[5] << 9) & 0xF800) + 0x400) & 0xFFFF), 0x400);
+  ext_pal_init &= 1;
+  load_param(&vram_mask, sizeof(vram_mask));
+  load_param(&addr, sizeof(addr));
+  load_param(&addr_latch, sizeof(addr_latch));
+
+  if (!EXT_VRAM_128K || (vram_mask != 0x1FFFF))
+  {
+    vram_mask = 0xFFFF;
+  }
+  else
+  {
+    reg[1] |= 0x80;
+    fifo_byte_access = 0;
+    bg_list_index = 0x1000;
+    for (i = 0; i < bg_list_index; i++)
+    {
+      bg_name_list[i] = i;
+      bg_name_dirty[i] = 0xFF;
+    }
+  }
+  addr &= addr_mask;
+  addr_latch &= addr_mask;
+
+  if (reg[1] & 0x04)
+  {
+    vdp_update_bases();
+    if (EXT_PAL_ACTIVE())
+    {
+      cram_ext_refresh();
+    }
+  }
+  return bufferptr;
+}
+
+
+/*--------------------------------------------------------------------------*/
+/* Extended palette (VDP register $1E, homebrew extension)                  */
+/*--------------------------------------------------------------------------*/
+
+static void cram_ext_update(int index)
+{
+  int backdrop = (index == border);
+
+  /* Color entry 0 of each palette is never displayed (transparent pixel) */
+  if (index & 0x0F)
+  {
+    color_update_ext(index, cram_ext[index]);
+  }
+  if (backdrop)
+  {
+    color_update_ext(0x00, cram_ext[index]);
+  }
+}
+
+static void cram_ext_refresh(void)
+{
+  int i;
+  if (EXT_PAL_ACTIVE())
+  {
+    int count = (ext_pal & 0x04) ? 0x100 : ((ext_pal & 0x02) ? 0x80 : 0x40);
+    for (i = 0; i < count; i++)
+    {
+      cram_ext_update(i);
+    }
+  }
+  else
+  {
+    color_update_m5(0x00, *(uint16 *)&cram[border << 1]);
+    for (i = 1; i < 0x40; i++)
+    {
+      color_update_m5(i, *(uint16 *)&cram[i << 1]);
+    }
+  }
+}
+
+static void cram_ext_w(unsigned int address, unsigned int data)
+{
+  int mask = (ext_pal & 0x04) ? 0xFF : ((ext_pal & 0x02) ? 0x7F : 0x3F);
+  int index = (address >> 1) & mask;
+  unsigned int c9;
+  uint32 cur_cycle = vdp_dma_step ? vdp_bus_cycle : m68k.cycles;
+
+  if ((ext_pal & 0x01) && !ext_pal_md)
+  {
+    /* 0BBBBBGGGGGRRRRR */
+    data &= 0x7FFF;
+    c9 = ((data >> 6) & 0x1C0) | ((data >> 4) & 0x38) | ((data >> 2) & 0x07);
+  }
+  else
+  {
+    /* 0000BBB0GGG0RRR0 */
+    c9 = ((data & 0xE00) >> 3) | ((data & 0x0E0) >> 2) | ((data & 0x00E) >> 1);
+    data = EXPAND_CRAM(c9);
+  }
+
+  /* keep standard CRAM up to date */
+  if (index < 0x40)
+  {
+    *(uint16 *)&cram[index << 1] = c9;
+  }
+
+  if (cram_ext[index] != data)
+  {
+    cram_ext[index] = data;
+    cram_ext_update(index);
+
+    /* CRAM modified during HBLANK */
+    if ((v_counter < bitmap.viewport.h) && (cur_cycle <= (mcycles_vdp + 860)) && ((reg[1] & 0x40) || (index == border)))
+    {
+      remap_line(v_counter);
+    }
+  }
+}
+
+/*--------------------------------------------------------------------------*/
+/* Internal 16-bit data bus access function (Mode 5 only)                   */
+/*--------------------------------------------------------------------------*/
+static void vdp_bus_w(unsigned int data)
+{
+  uint32 cur_cycle = vdp_dma_step ? vdp_bus_cycle : m68k.cycles;
+
+  /* write data to next FIFO entry */
+  fifo[fifo_idx] = data;
+
+  /* increment FIFO write pointer */
+  fifo_idx = (fifo_idx + 1) & 3;
+
+  /* Check destination code (CD0-CD3) */
+  switch (code & 0x0F)
+  {
+    case 0x01:  /* VRAM */
+    {
+      if (VRAM_128K_DRAM())
+      {
+        int index = VRAM_128K_TO_64K_BYTE(addr);
+        uint8 byte_val = data & 0xFF;
+        int sat_hit = ((addr & (0x10000 | sat_base_mask)) == satb);
+        int changed = 0;
+
+        /* Internal SAT cache snoops unswizzled 17-bit VDP address */
+        if (sat_hit)
+        {
+          uint16 *sp = (uint16 *)&sat[addr & sat_addr_mask & ~1];
+          if (*sp != data)
+          {
+            *sp = data;
+            changed = 1;
+          }
+        }
+
+        if (byte_val != READ_BYTE(vram, index))
+        {
+          int name;
+          WRITE_BYTE(vram, index, byte_val);
+          MARK_BG_DIRTY(index);
+          changed = 1;
+        }
+
+        if (changed && sat_hit)
+        {
+          vdp_sat_write_notify(addr & sat_addr_mask & ~1, cur_cycle);
+        }
+      }
+      else
+      {
+        /* VRAM address */
+        int index = addr & (vram_mask & ~1);
+
+        /* Pointer to VRAM */
+        uint16 *p = (uint16 *)&vram[index];
+        int sat_hit = ((index & sat_base_mask) == satb);
+        int sat_changed = 0;
+
+        /* Byte-swap data if A0 is set (A0 is ignored in 128K mode) */
+        if ((addr & 1) && !VRAM_128K_ACTIVE())
+        {
+          data = ((data >> 8) | (data << 8)) & 0xFFFF;
+        }
+
+        /* Intercept writes to Sprite Attribute Table */
+        if (sat_hit)
+        {
+          /* Update internal SAT */
+          uint16 *sp = (uint16 *)&sat[index & sat_addr_mask];
+          if (*sp != data)
+          {
+            *sp = data;
+            sat_changed = 1;
+          }
+        }
+
+        /* Only write unique data to VRAM */
+        if (data != *p)
+        {
+          int name;
+
+          /* Write data to VRAM */
+          *p = data;
+
+          /* Update pattern cache */
+          MARK_BG_DIRTY (index);
+
+          if (sat_hit)
+          {
+            vdp_sat_write_notify(index & sat_addr_mask, cur_cycle);
+          }
+
+          /* HScroll entry for current line modified during HBLANK before HSCROLL_READ */
+          if (((int)v_counter == line_rendered) && (v_counter < bitmap.viewport.h) && (reg[1] & 0x40))
+          {
+            if ((cur_cycle <= (mcycles_vdp + 660)) && ((uint32)(index & ~3) == (hscb + ((v_counter & hscroll_mask) << 2))))
+            {
+              render_line_partial(v_counter, 0);
+            }
+          }
+        }
+        else if (sat_changed)
+        {
+          vdp_sat_write_notify(index & sat_addr_mask, cur_cycle);
+        }
+      }
+
+#ifdef HOOK_CPU
+      if (UNLIKELY(cpu_hook))
+        cpu_hook(HOOK_VRAM_W, 2, addr, data);
+#endif
+
+#ifdef LOGVDP
+      error("[%d(%d)][%d(%d)] VRAM 0x%x write -> 0x%x (%x)\n", v_counter, (v_counter + (m68k.cycles - mcycles_vdp)/MCYCLES_PER_LINE)%lines_per_frame, m68k.cycles, m68k.cycles%MCYCLES_PER_LINE, addr, data, m68k_get_reg(M68K_REG_PC));
+#endif
+      break;
+    }
+
+    case 0x03:  /* CRAM */
+    {
+      /* Pointer to CRAM 9-bit word */
+      uint16 *p = (uint16 *)&cram[addr & 0x7E];
+
+      /* Extended palette */
+      if (EXT_PAL_ACTIVE())
+      {
+        cram_ext_w(addr, data);
+        break;
+      }
+
+      /* Pack 16-bit bus data (BBB0GGG0RRR0) to 9-bit CRAM data (BBBGGGRRR) */
+      data = ((data & 0xE00) >> 3) | ((data & 0x0E0) >> 2) | ((data & 0x00E) >> 1);
+
+      /* Check if CRAM data is being modified */
+      if (data != *p)
+      {
+        /* CRAM index (64 words) */
+        int index = (addr >> 1) & 0x3F;
+
+        /* Write CRAM data */
+        *p = data;
+
+        /* Color entry 0 of each palette is never displayed (transparent pixel) */
+        if (index & 0x0F)
+        {
+          /* Update color palette */
+          color_update_m5(index, data);
+        }
+
+        /* Update backdrop color */
+        if (index == border)
+        {
+          color_update_m5(0x00, data);
+        }
+
+        /* CRAM modified during HBLANK (Striker, Zero the Kamikaze, Yuu Yuu Hakusho, etc) */
+        if (v_counter < bitmap.viewport.h)
+        {
+          if ((cur_cycle <= (mcycles_vdp + 860)) && ((reg[1] & 0x40) || (index == border)))
+          {
+            /* Remap current line */
+            remap_line(v_counter);
+          }
+          else if ((vdp_dbg & 0x01C0) && ((int)v_counter == line_rendered))
+          {
+            int px = vdp_active_pixel_offset(cur_cycle);
+            if (px < bitmap.viewport.w)
+            {
+              remap_line_partial(v_counter, px);
+            }
+          }
+        }
+      }
+
+#ifdef HOOK_CPU
+      if (UNLIKELY(cpu_hook))
+        cpu_hook(HOOK_CRAM_W, 2, addr, data);
+#endif
+
+#ifdef LOGVDP
+      error("[%d(%d)][%d(%d)] CRAM 0x%x write -> 0x%x (%x)\n", v_counter, (v_counter + (m68k.cycles - mcycles_vdp)/MCYCLES_PER_LINE)%lines_per_frame, m68k.cycles, m68k.cycles%MCYCLES_PER_LINE, addr, data, m68k_get_reg(M68K_REG_PC));
+#endif
+      break;
+    }
+
+    case 0x05:  /* VSRAM */
+    {
+      uint16 *p = (uint16 *)&vsram[addr & 0x7E];
+      uint16 prev = *p;
+      *p = data;
+
+      /* 2-cell Vscroll mode */
+      if ((reg[11] & 0x04) && ((prev ^ data) & 0x07FF))
+      {
+        if ((v_counter < bitmap.viewport.h) && (reg[1] & 0x40))
+        {
+          if (cur_cycle <= (mcycles_vdp + 860))
+          {
+            /* VSRAM writes during HBLANK (Adventures of Batman & Robin) */
+            if ((int)v_counter == line_rendered)
+            {
+              render_line_partial(v_counter, 0);
+            }
+            else
+            {
+              render_line(v_counter);
+            }
+          }
+          else if ((int)v_counter == line_rendered)
+          {
+            /* Mid-line VSRAM writes ahead of column rendering beam */
+            int col = (addr & 0x7C) >> 2;
+            int step = (reg[12] & 1) ? 128 : 160;
+            int cur_col = (int)(cur_cycle - (mcycles_vdp + 860)) / step;
+            if ((col < (bitmap.viewport.w >> 4)) && (col >= cur_col))
+            {
+              render_line_partial(v_counter, col << 4);
+            }
+          }
+        }
+      }
+
+#ifdef HOOK_CPU
+      if (UNLIKELY(cpu_hook))
+        cpu_hook(HOOK_VSRAM_W, 2, addr, data);
+#endif
+
+#ifdef LOGVDP
+      error("[%d(%d)][%d(%d)] VSRAM 0x%x write -> 0x%x (%x)\n", v_counter, (v_counter + (m68k.cycles - mcycles_vdp)/MCYCLES_PER_LINE)%lines_per_frame, m68k.cycles, m68k.cycles%MCYCLES_PER_LINE, addr, data, m68k_get_reg(M68K_REG_PC));
+#endif
+      break;
+    }
+
+    default:
+    {
+#ifdef LOGERROR
+      error("[%d(%d)][%d(%d)] Invalid (%d) 0x%x write -> 0x%x (%x)\n", v_counter, (v_counter + (m68k.cycles - mcycles_vdp)/MCYCLES_PER_LINE)%lines_per_frame, m68k.cycles, m68k.cycles%MCYCLES_PER_LINE, code, addr, data, m68k_get_reg(M68K_REG_PC));
+#endif
+      break;
+    }
+  }
+
+  /* Advance bus cycle tracking during DMA */
+  if (vdp_dma_step)
+  {
+    vdp_bus_cycle += vdp_dma_step;
+  }
+
+  /* Increment address register */
+  addr = (addr + reg[15]) & addr_mask;
+}
+
+
+/*--------------------------------------------------------------------------*/
+/* 68k bus interface (Mega Drive VDP only)                                     */
+/*--------------------------------------------------------------------------*/
+
+static void vdp_68k_data_w_m4(unsigned int data)
+{
+  /* Clear pending flag */
+  pending = 0;
+
+  /* Restricted VDP writes during active display */
+  if (!(status & 8) && (reg[1] & 0x40))
+  {
+    int slot = 0;
+
+    /* Cycle-accurate VDP data port access */
+    int cycles = m68k.cycles;
+
+    /* Check against last FIFO entry read-out cycle */
+    if (cycles < fifo_cycles[(fifo_idx + 3) & 3])
+    {
+      /* Check against oldest FIFO entry read-out cycle */
+      if (cycles < fifo_cycles[fifo_idx])
+      {
+        /* FIFO is full, 68k waits until oldest FIFO entry is processed (Chaos Engine / Soldiers of Fortune, Double Clutch, Titan Overdrive Demo) */
+        m68k.cycles = (((fifo_cycles[fifo_idx] + 6) / 7) * 7);
+      }
+
+      /* FIFO is not empty, next FIFO entry will be processed after last FIFO entry */
+      cycles = fifo_cycles[(fifo_idx + 3) & 3];
+    }
+
+    /* Determine next FIFO entry processing slot */
+    cycles -= mcycles_vdp;
+    while (cycles >= fifo_timing[slot]) slot++;
+
+    /* Update last FIFO entry read-out cycle */
+    fifo_cycles[fifo_idx] = mcycles_vdp + fifo_timing[slot + fifo_byte_access];
+  }
+
+  /* Check destination code */
+  if (code & 0x02)
+  {
+    /* CRAM index (32 words) */
+    int index = addr & 0x1F;
+
+    /* Pointer to CRAM 9-bit word */
+    uint16 *p = (uint16 *)&cram[index << 1];
+
+    /* Pack 16-bit data (xxx000BBGGRR) to 9-bit CRAM data (xxxBBGGRR) */
+    data = ((data & 0xE00) >> 3) | (data & 0x3F);
+
+    /* Check if CRAM data is being modified */
+    if (data != *p)
+    {
+      /* Write CRAM data */
+      *p = data;
+
+      /* Update color palette */
+      color_update_m4(index, data);
+
+      /* Update backdrop color */
+      if (index == (0x10 | (border & 0x0F)))
+      {
+        color_update_m4(0x40, data);
+      }
+    }
+  }
+  else
+  {
+    /* VRAM address (16KB) */
+    int index = addr & 0x3FFE;
+
+    /* Pointer to VRAM */
+    uint16 *p = (uint16 *)&vram[index];
+
+    /* Byte-swap data if A0 is set */
+    if (addr & 1)
+    {
+      data = ((data >> 8) | (data << 8)) & 0xFFFF;
+    }
+
+    /* Only write unique data to VRAM */
+    if (data != *p)
+    {
+      int name;
+
+      /* Write data to VRAM */
+      *p = data;
+
+      /* Update the pattern cache */
+      MARK_BG_DIRTY (index);
+    }
+  }
+
+  /* Increment address register (TODO: check how address is incremented in Mode 4) */
+  addr = (addr + (reg[15] + 1)) & addr_mask;
+}
+
+static void vdp_68k_data_w_m5(unsigned int data)
+{
+  /* Clear pending flag */
+  pending = 0;
+
+  /* Restricted VDP writes during active display */
+  if (!(status & 8) && (reg[1] & 0x40))
+  {
+    int slot = 0;
+
+    /* Cycle-accurate VDP data port access */
+    int cycles = m68k.cycles;
+
+    /* Check against last FIFO entry read-out cycle */
+    if (cycles < fifo_cycles[(fifo_idx + 3) & 3])
+    {
+      /* Check against oldest FIFO entry read-out cycle */
+      if (cycles < fifo_cycles[fifo_idx])
+      {
+        /* FIFO is full, 68k waits until oldest FIFO entry is processed (Chaos Engine / Soldiers of Fortune, Double Clutch, Titan Overdrive Demo) */
+        m68k.cycles = (((fifo_cycles[fifo_idx] + 6) / 7) * 7);
+      }
+
+      /* FIFO is not empty, next FIFO entry will be processed after last FIFO entry */
+      cycles = fifo_cycles[(fifo_idx + 3) & 3];
+    }
+
+    /* Determine next FIFO entry processing slot */
+    cycles -= mcycles_vdp;
+    while (cycles >= fifo_timing[slot]) slot++;
+
+    /* Update last FIFO entry read-out cycle */
+    fifo_cycles[fifo_idx] = mcycles_vdp + fifo_timing[slot + fifo_byte_access];
+  }
+
+  /* Write data */
+  vdp_bus_w(data);
+
+  /* Check if DMA Fill is pending */
+  if (dmafill)
+  {
+    /* DMA length */
+    dma_length = (reg[20] << 8) | reg[19];
+
+    /* Zero DMA length (pre-decrementing counter) */
+    if (!dma_length)
+    {
+      dma_length = 0x10000;
+    }
+
+    /* Trigger DMA */
+    vdp_dma_update(m68k.cycles);
+
+    /* Clear DMA Fill pending flag */
+    dmafill = 0;
+  }
+}
+
+static unsigned int vdp_68k_data_r_m4(void)
+{
+  /* VRAM address */
+  int index = addr & 0x3FFE;
+
+  /* Clear pending flag */
+  pending = 0;
+
+  /* Increment address register (TODO: check how address is incremented in Mode 4) */
+  addr = (addr + (reg[15] + 1)) & addr_mask;
+
+  /* Read VRAM data */
+  return *(uint16 *) &vram[index];
+}
+
+static unsigned int vdp_68k_data_r_m5(void)
+{
+  uint16 data = 0;
+
+  /* Clear pending flag */
+  pending = 0;
+
+  /* Check destination code (CD0-CD3) & CD4 */
+  switch (code & 0x1F)
+  {
+    case 0x00:
+    {
+      /* read two bytes from VRAM */
+      if (VRAM_128K_DRAM())
+      {
+        data = *(uint16 *)&vram[VRAM_128K_TO_64K_BYTE(addr) & ~1];
+      }
+      else
+      {
+        data = *(uint16 *)&vram[addr & (vram_mask & ~1)];
+      }
+
+#ifdef HOOK_CPU
+      if (UNLIKELY(cpu_hook))
+        cpu_hook(HOOK_VRAM_R, 2, addr, data);
+#endif
+
+#ifdef LOGVDP
+      error("[%d(%d)][%d(%d)] VRAM 0x%x read -> 0x%x (%x)\n", v_counter, (v_counter + (m68k.cycles - mcycles_vdp)/MCYCLES_PER_LINE)%lines_per_frame, m68k.cycles, m68k.cycles%MCYCLES_PER_LINE, addr, data, m68k_get_reg(M68K_REG_PC));
+#endif
+      break;
+    }
+
+    case 0x04:
+    {
+      /* VSRAM index */
+      int index = addr & 0x7E;
+
+      /* Check against VSRAM max size (80 x 11-bits) */
+      if (index >= 0x50)
+      {
+        /* Wrap to address 0 (TODO: check if still true with Genesis 3 model) */
+        index = 0;
+      }
+
+      /* Read 11-bit word from VSRAM */
+      data = *(uint16 *)&vsram[index] & 0x7FF;
+
+      /* Unused bits are set using data from next available FIFO entry */
+      data |= (fifo[fifo_idx] & ~0x7FF);
+
+#ifdef HOOK_CPU
+      if (UNLIKELY(cpu_hook))
+        cpu_hook(HOOK_VSRAM_R, 2, addr, data);
+#endif
+
+#ifdef LOGVDP
+      error("[%d(%d)][%d(%d)] VSRAM 0x%x read -> 0x%x (%x)\n", v_counter, (v_counter + (m68k.cycles - mcycles_vdp)/MCYCLES_PER_LINE)%lines_per_frame, m68k.cycles, m68k.cycles%MCYCLES_PER_LINE, addr, data, m68k_get_reg(M68K_REG_PC));
+#endif
+      break;
+    }
+
+    case 0x08:
+    {
+      if (EXT_PAL_ACTIVE())
+      {
+        int mask = (ext_pal & 0x04) ? 0xFF : ((ext_pal & 0x02) ? 0x7F : 0x3F);
+        int index = (addr >> 1) & mask;
+        if ((ext_pal & 0x01) && !ext_pal_md)
+        {
+          /* 0BBBBBGGGGGRRRRR */
+          data = cram_ext[index] & 0x7FFF;
+          data |= (fifo[fifo_idx] & ~0x7FFF);
+        }
+        else
+        {
+          /* 0000BBB0GGG0RRR0 */
+          unsigned int v = cram_ext[index];
+          unsigned int c9 = ((v >> 6) & 0x1C0) | ((v >> 4) & 0x38) | ((v >> 2) & 0x07);
+          data = ((c9 & 0x1C0) << 3) | ((c9 & 0x038) << 2) | ((c9 & 0x007) << 1);
+          data |= (fifo[fifo_idx] & ~0xEEE);
+        }
+      }
+      else
+      {
+        /* Read 9-bit word from CRAM */
+        data = *(uint16 *)&cram[addr & 0x7E];
+
+        /* Unpack 9-bit CRAM data (BBBGGGRRR) to 16-bit bus data (BBB0GGG0RRR0) */
+        data = ((data & 0x1C0) << 3) | ((data & 0x038) << 2) | ((data & 0x007) << 1);
+
+        /* Unused bits are set using data from next available FIFO entry */
+        data |= (fifo[fifo_idx] & ~0xEEE);
+      }
+
+#ifdef HOOK_CPU
+      if (UNLIKELY(cpu_hook))
+        cpu_hook(HOOK_CRAM_R, 2, addr, data);
+#endif
+
+#ifdef LOGVDP
+      error("[%d(%d)][%d(%d)] CRAM 0x%x read -> 0x%x (%x)\n", v_counter, (v_counter + (m68k.cycles - mcycles_vdp)/MCYCLES_PER_LINE)%lines_per_frame, m68k.cycles, m68k.cycles%MCYCLES_PER_LINE, addr, data, m68k_get_reg(M68K_REG_PC));
+#endif
+      break;
+    }
+
+    case 0x0c: /* undocumented 8-bit VRAM read */
+    {
+      /* Read one byte from VRAM adjacent address */
+      if (VRAM_128K_DRAM())
+      {
+        data = READ_BYTE(vram, VRAM_128K_TO_64K_BYTE(addr));
+      }
+      else
+      {
+        data = READ_BYTE(vram, (addr ^ 1) & vram_mask);
+      }
+
+      /* Unused bits are set using data from next available FIFO entry */
+      data |= (fifo[fifo_idx] & ~0xFF);
+
+#ifdef HOOK_CPU
+      if (UNLIKELY(cpu_hook))
+        cpu_hook(HOOK_VRAM_R, 2, addr, data);
+#endif
+
+#ifdef LOGVDP
+      error("[%d(%d)][%d(%d)] 8-bit VRAM 0x%x read -> 0x%x (%x)\n", v_counter, (v_counter + (m68k.cycles - mcycles_vdp)/MCYCLES_PER_LINE)%lines_per_frame, m68k.cycles, m68k.cycles%MCYCLES_PER_LINE, addr, data, m68k_get_reg(M68K_REG_PC));
+#endif
+      break;
+    }
+
+    default:
+    {
+      /* Invalid code value (normally locks VDP, hard reset required) */
+#ifdef LOGERROR
+      error("[%d(%d)][%d(%d)] Invalid (%d) 0x%x read (%x)\n", v_counter, (v_counter + (m68k.cycles - mcycles_vdp)/MCYCLES_PER_LINE)%lines_per_frame, m68k.cycles, m68k.cycles%MCYCLES_PER_LINE, code, addr, m68k_get_reg(M68K_REG_PC));
+#endif
+      break;
+    }
+  }
+
+  /* Increment address register */
+  addr = (addr + reg[15]) & addr_mask;
+
+  /* Return data */
+  return data;
+}
+
+
+/*--------------------------------------------------------------------------*/
+/* Z80 bus interface (Mega Drive VDP in Master System compatibility mode)   */
+/*--------------------------------------------------------------------------*/
+
+static void vdp_z80_data_w_m4(unsigned int data)
+{
+  /* Clear pending flag */
+  pending = 0;
+
+  /* Check destination code */
+  if (code & 0x02)
+  {
+    /* CRAM index (32 words) */
+    int index = addr & 0x1F;
+
+    /* Pointer to CRAM word */
+    uint16 *p = (uint16 *)&cram[index << 1];
+
+    /* Check if CRAM data is being modified */
+    if (data != *p)
+    {
+      /* Write CRAM data */
+      *p = data;
+
+      /* Update color palette */
+      color_update_m4(index, data);
+
+      /* Update backdrop color */
+      if (index == (0x10 | (border & 0x0F)))
+      {
+        color_update_m4(0x40, data);
+      }
+    }
+  }
+  else
+  {
+    /* VRAM address */
+    int index = addr & 0x3FFF;
+
+    /* Only write unique data to VRAM */
+    if (data != vram[index])
+    {
+      int name;
+
+      /* Write data */
+      vram[index] = data;
+
+      /* Update pattern cache */
+      MARK_BG_DIRTY(index);
+    }
+  }
+
+  /* Increment address register (TODO: check how address is incremented in Mode 4) */
+  addr = (addr + (reg[15] + 1)) & addr_mask;
+}
+
+static void vdp_z80_data_w_m5(unsigned int data)
+{
+  /* Clear pending flag */
+  pending = 0;
+
+  /* Push byte into FIFO */
+  fifo[fifo_idx] = data << 8;
+  fifo_idx = (fifo_idx + 1) & 3;
+
+  /* Check destination code (CD0-CD3) */
+  switch (code & 0x0F)
+  {
+    case 0x01:  /* VRAM */
+    {
+      if (VRAM_128K_DRAM())
+      {
+        int index = VRAM_128K_TO_64K_BYTE(addr);
+        if ((addr & (0x10000 | sat_base_mask)) == satb)
+        {
+          WRITE_BYTE(sat, (addr ^ 1) & sat_addr_mask, data);
+        }
+        if (data != READ_BYTE(vram, index))
+        {
+          int name;
+          WRITE_BYTE(vram, index, data);
+          MARK_BG_DIRTY(index);
+        }
+      }
+      else
+      {
+        /* VRAM address (write low byte to even address & high byte to odd address) */
+        int index = (addr ^ 1) & vram_mask;
+
+        /* Intercept writes to Sprite Attribute Table */
+        if ((index & sat_base_mask) == satb)
+        {
+          /* Update internal SAT */
+          WRITE_BYTE(sat, index & sat_addr_mask, data);
+        }
+
+        /* Only write unique data to VRAM */
+        if (data != READ_BYTE(vram, index))
+        {
+          int name;
+
+          /* Write data */
+          WRITE_BYTE(vram, index, data);
+
+          /* Update pattern cache */
+          MARK_BG_DIRTY (index);
+        }
+      }
+      break;
+    }
+
+    case 0x03:  /* CRAM */
+    {
+      /* Pointer to CRAM word */
+      uint16 *p = (uint16 *)&cram[addr & 0x7E];
+
+      /* Pack 8-bit value into 9-bit CRAM data */
+      if (addr & 1)
+      {
+        /* Write high byte (0000BBB0 -> BBBxxxxxx) */
+        data = (*p & 0x3F) | ((data & 0x0E) << 5);
+      }
+      else
+      {
+        /* Write low byte (GGG0RRR0 -> xxxGGGRRR) */
+        data = (*p & 0x1C0) | ((data & 0x0E) >> 1)| ((data & 0xE0) >> 2);
+      }
+
+      /* Check if CRAM data is being modified */
+      if (data != *p)
+      {
+        /* CRAM index (64 words) */
+        int index = (addr >> 1) & 0x3F;
+
+        /* Write CRAM data */
+        *p = data;
+
+        /* Color entry 0 of each palette is never displayed (transparent pixel) */
+        if (index & 0x0F)
+        {
+          /* Update color palette */
+          color_update_m5(index, data);
+        }
+
+        /* Update backdrop color */
+        if (index == border)
+        {
+          color_update_m5(0x00, data);
+        }
+      }
+      break;
+    }
+
+    case 0x05: /* VSRAM */
+    {
+      /* Write low byte to even address & high byte to odd address */
+      WRITE_BYTE(vsram, (addr & 0x7F) ^ 1, data);
+      break;
+    }
+  }
+
+  /* Increment address register  */
+  addr = (addr + reg[15]) & addr_mask;
+
+  /* Check if DMA Fill is pending */
+  if (dmafill)
+  {
+    /* Clear DMA Fill pending flag */
+    dmafill = 0;
+
+    /* DMA length */
+    dma_length = (reg[20] << 8) | reg[19];
+
+    /* Zero DMA length (pre-decrementing counter) */
+    if (!dma_length)
+    {
+      dma_length = 0x10000;
+    }
+
+    /* Trigger DMA */
+    vdp_dma_update(Z80.cycles);
+  }
+}
+
+static unsigned int vdp_z80_data_r_m4(void)
+{
+  /* Read buffer */
+  unsigned int data = fifo[0];
+
+  /* Clear pending flag */
+  pending = 0;
+
+  /* Process next read */
+  fifo[0] = vram[addr & 0x3FFF];
+
+  /* Increment address register (TODO: check how address is incremented with Mega Drive VDP in Mode 4) */
+  addr = (addr + (reg[15] + 1)) & addr_mask;
+
+  /* Return data */
+  return data;
+}
+
+static unsigned int vdp_z80_data_r_m5(void)
+{
+  unsigned int data = 0;
+
+  /* Clear pending flag */
+  pending = 0;
+
+  /* Check destination code (CD0-CD3) & CD4 */
+  switch (code & 0x1F)
+  {
+    case 0x00: /* VRAM */
+    {
+      /* Return low byte from even address & high byte from odd address */
+      if (VRAM_128K_DRAM())
+      {
+        data = READ_BYTE(vram, VRAM_128K_TO_64K_BYTE(addr));
+      }
+      else
+      {
+        data = READ_BYTE(vram, (addr ^ 1) & vram_mask);
+      }
+      break;
+    }
+
+    case 0x04: /* VSRAM */
+    {
+      /* Return low byte from even address & high byte from odd address */
+      data = READ_BYTE(vsram, (addr & 0x7F) ^ 1);
+      break;
+    }
+
+    case 0x08: /* CRAM */
+    {
+      if (EXT_PAL_ACTIVE())
+      {
+        int mask = (ext_pal & 0x04) ? 0xFF : ((ext_pal & 0x02) ? 0x7F : 0x3F);
+        int index = (addr >> 1) & mask;
+        if ((ext_pal & 0x01) && !ext_pal_md)
+        {
+          data = cram_ext[index] & 0x7FFF;
+        }
+        else
+        {
+          unsigned int v = cram_ext[index];
+          unsigned int c9 = ((v >> 6) & 0x1C0) | ((v >> 4) & 0x38) | ((v >> 2) & 0x07);
+          data = ((c9 & 0x1C0) << 3) | ((c9 & 0x038) << 2) | ((c9 & 0x007) << 1);
+        }
+      }
+      else
+      {
+        /* Read CRAM data */
+        data = *(uint16 *)&cram[addr & 0x7E];
+
+        /* Unpack 9-bit CRAM data (BBBGGGRRR) to 16-bit data (BBB0GGG0RRR0) */
+        data = ((data & 0x1C0) << 3) | ((data & 0x038) << 2) | ((data & 0x007) << 1);
+      }
+
+      /* Return low byte from even address & high byte from odd address */
+      if (addr & 1)
+      {
+        data = data >> 8;
+      }
+
+      data &= 0xFF;
+      break;
+    }
+  }
+
+  /* Increment address register */
+  addr = (addr + reg[15]) & addr_mask;
+
+  /* Return data */
+  return data;
+}
+
+
+/*-----------------------------------------------------------------------------*/
+/* Z80 bus interface (Master System, Game Gear & SG-1000 VDP)                  */
+/*-----------------------------------------------------------------------------*/
+
+static void vdp_z80_data_w_ms(unsigned int data)
+{
+  /* Clear pending flag */
+  pending = 0;
+
+  if (code < 3)
+  {
+    int index;
+
+    /* Check if we are already on next line */
+    if ((Z80.cycles - mcycles_vdp) >= MCYCLES_PER_LINE)
+    {
+      /* update line counter */
+      int line = (v_counter + 1) % lines_per_frame;
+
+      /* check if we are within active display range */
+      if ((line < bitmap.viewport.h) && !(work_ram[0x1ffb] & cart.special & HW_3D_GLASSES))
+      {
+        /* update VCounter to indicate next line has already been rendered */
+        v_counter = line;
+
+        /* render next line */
+        render_line(line);
+      }
+    }
+
+    /* VRAM address */
+    index = addr & 0x3FFF;
+
+    /* VRAM write */
+    if (data != vram[index])
+    {
+      int name;
+      vram[index] = data;
+      MARK_BG_DIRTY(index);
+    }
+
+#ifdef LOGVDP
+    error("[%d(%d)][%d(%d)] VRAM 0x%x write -> 0x%x (%x)\n", v_counter, (v_counter + (Z80.cycles - mcycles_vdp)/MCYCLES_PER_LINE)%lines_per_frame, Z80.cycles, Z80.cycles%MCYCLES_PER_LINE, index, data, Z80.pc.w.l);
+#endif
+  }
+  else
+  {
+    /* CRAM address */
+    int index = addr & 0x1F;
+
+    /* Pointer to CRAM word */
+    uint16 *p = (uint16 *)&cram[index << 1];
+
+    /* Check if CRAM data is being modified */
+    if (data != *p)
+    {
+      /* Write CRAM data */
+      *p = data;
+
+      /* Update color palette */
+      color_update_m4(index, data);
+
+      /* Update backdrop color */
+      if (index == (0x10 | (border & 0x0F)))
+      {
+        color_update_m4(0x40, data);
+      }
+    }
+#ifdef LOGVDP
+    error("[%d(%d)][%d(%d)] CRAM 0x%x write -> 0x%x (%x)\n", v_counter, (v_counter + (Z80.cycles - mcycles_vdp)/MCYCLES_PER_LINE)%lines_per_frame, Z80.cycles, Z80.cycles%MCYCLES_PER_LINE, addr, data, Z80.pc.w.l);
+#endif
+  }
+
+  /* Update read buffer */
+  fifo[0] = data;
+
+  /* Update address register */
+  addr = (addr + 1) & addr_mask;
+}
+
+static void vdp_z80_data_w_gg(unsigned int data)
+{
+  /* Clear pending flag */
+  pending = 0;
+
+  if (code < 3)
+  {
+    int index;
+
+    /* Check if we are already on next line */
+    if ((Z80.cycles - mcycles_vdp) >= MCYCLES_PER_LINE)
+    {
+      /* update line counter */
+      int line = (v_counter + 1) % lines_per_frame;
+
+      /* check if we are within active display range */
+      if ((line < bitmap.viewport.h) && !(work_ram[0x1ffb] & cart.special & HW_3D_GLASSES))
+      {
+        /* update VCounter to indicate next line has already been rendered */
+        v_counter = line;
+
+        /* render next line */
+        render_line(line);
+      }
+    }
+
+    /* VRAM address */
+    index = addr & 0x3FFF;
+
+    /* VRAM write */
+    if (data != vram[index])
+    {
+      int name;
+      vram[index] = data;
+      MARK_BG_DIRTY(index);
+    }
+#ifdef LOGVDP
+    error("[%d(%d)][%d(%d)] VRAM 0x%x write -> 0x%x (%x)\n", v_counter, (v_counter + (Z80.cycles - mcycles_vdp)/MCYCLES_PER_LINE)%lines_per_frame, Z80.cycles, Z80.cycles%MCYCLES_PER_LINE, index, data, Z80.pc.w.l);
+#endif
+  }
+  else
+  {
+    if (addr & 1)
+    {
+      /* Pointer to CRAM word */
+      uint16 *p = (uint16 *)&cram[addr & 0x3E];
+
+      /* 12-bit data word */
+      data = (data << 8) | cached_write;
+
+      /* Check if CRAM data is being modified */
+      if (data != *p)
+      {
+        /* Color index (0-31) */
+        int index = (addr >> 1) & 0x1F;
+        
+        /* Write CRAM data */
+        *p = data;
+
+        /* Update color palette */
+        color_update_m4(index, data);
+
+        /* Update backdrop color */
+        if (index == (0x10 | (border & 0x0F)))
+        {
+          color_update_m4(0x40, data);
+        }
+      }
+    }
+    else
+    {
+      /* Latch LSB */
+      cached_write = data;
+    }
+#ifdef LOGVDP
+    error("[%d(%d)][%d(%d)] CRAM 0x%x write -> 0x%x (%x)\n", v_counter, (v_counter + (Z80.cycles - mcycles_vdp)/MCYCLES_PER_LINE)%lines_per_frame, Z80.cycles, Z80.cycles%MCYCLES_PER_LINE, addr, data, Z80.pc.w.l);
+#endif
+  }
+
+  /* Update read buffer */
+  fifo[0] = data;
+
+  /* Update address register */
+  addr = (addr + 1) & addr_mask;
+}
+
+static void vdp_z80_data_w_sg(unsigned int data)
+{
+  /* VRAM address */
+  int index = addr & 0x3FFF;
+
+  /* Clear pending flag */
+  pending = 0;
+
+  /* VRAM write */
+  vram[index] = data;
+
+  /* Update address register */
+  addr = (addr + 1) & addr_mask;
+
+#ifdef LOGVDP
+  error("[%d(%d)][%d(%d)] VRAM 0x%x write -> 0x%x (%x)\n", v_counter, (v_counter + (Z80.cycles - mcycles_vdp)/MCYCLES_PER_LINE)%lines_per_frame, Z80.cycles, Z80.cycles%MCYCLES_PER_LINE, index, data, Z80.pc.w.l);
+#endif
+}
+
+/*--------------------------------------------------------------------------*/
+/* DMA operations (Mega Drive VDP only)                                     */
+/*--------------------------------------------------------------------------*/
+
+/* DMA from 68K bus: $000000-$7FFFFF (external area) */
+static void vdp_dma_68k_ext(unsigned int length)
+{
+  uint16 data;
+
+  /* 68k bus source address */
+  uint32 source = (reg[23] << 17) | (dma_src << 1);
+
+  do
+  {
+    /* Read data word from 68k bus */
+    if (m68k.memory_map[source>>16].read16)
+    {
+      data = m68k.memory_map[source>>16].read16(source);
+    }
+    else
+    {
+      data = *(uint16 *)(m68k.memory_map[source>>16].base + (source & 0xFFFF));
+    }
+ 
+    /* Increment source address */
+    source += 2;
+
+    /* 128k DMA window */
+    source = (reg[23] << 17) | (source & 0x1FFFF);
+
+    /* Write data word to VRAM, CRAM or VSRAM */
+    vdp_bus_w(data);
+  }
+  while (--length);
+
+  /* Update DMA source address */
+  dma_src = (source >> 1) & 0xffff;
+}
+
+/* DMA from 68K bus: $800000-$FFFFFF (internal area) except I/O area */
+static void vdp_dma_68k_ram(unsigned int length)
+{
+  uint16 data;
+
+  /* 68k bus source address */
+  uint32 source = (reg[23] << 17) | (dma_src << 1);
+
+  do
+  {
+    /* access Work-RAM by default  */
+    data = *(uint16 *)(m68k.memory_map[(source >> 16) & 0xFF].base + (source & 0xFFFF));
+   
+    /* Increment source address */
+    source += 2;
+
+    /* 128k DMA window */
+    source = (reg[23] << 17) | (source & 0x1FFFF);
+
+    /* Write data word to VRAM, CRAM or VSRAM */
+    vdp_bus_w(data);
+  }
+  while (--length);
+
+  /* Update DMA source address */
+  dma_src = (source >> 1) & 0xffff;
+}
+
+/* DMA from 68K bus: $A00000-$A1FFFF (I/O area) specific */
+static void vdp_dma_68k_io(unsigned int length)
+{
+  uint16 data;
+
+  /* 68k bus source address */
+  uint32 source = (reg[23] << 17) | (dma_src << 1);
+
+  do
+  {
+    /* Z80 area */
+    if (source <= 0xA0FFFF)
+    {
+      /* Return $FFFF only when the Z80 isn't hogging the Z-bus.
+      (e.g. Z80 isn't reset and 68000 has the bus) */
+      data = ((zstate ^ 3) ? *(uint16 *)(work_ram + (source & 0xFFFF)) : 0xFFFF);
+    }
+
+    /* The I/O chip and work RAM try to drive the data bus which results 
+       in both values being combined in random ways when read.
+       We return the I/O chip values which seem to have precedence, */
+    else if (source <= 0xA1001F)
+    {
+      data = io_68k_read((source >> 1) & 0x0F);
+      data = (data << 8 | data);
+    }
+
+    /* All remaining locations access work RAM */
+    else
+    {
+      data = *(uint16 *)(work_ram + (source & 0xFFFF));
+    }
+
+    /* Increment source address */
+    source += 2;
+
+    /* 128k DMA window */
+    source = (reg[23] << 17) | (source & 0x1FFFF);
+
+    /* Write data to VRAM, CRAM or VSRAM */
+    vdp_bus_w(data);
+  }
+  while (--length);
+
+  /* Update DMA source address */
+  dma_src = (source >> 1) & 0xffff;
+}
+
+/*  VRAM Copy */
+static void vdp_dma_copy(unsigned int length)
+{
+  /* CD4 should be set (CD0-CD3 ignored) otherwise VDP locks (hard reset needed) */
+  if (code & 0x10)
+  {
+    int name;
+    uint8 data;
+    
+    /* VRAM source address */
+    uint16 source = dma_src;
+
+    /* 16-bit VRAM bus: whole words are transferred in 128K mode */
+    if (VRAM_128K_ACTIVE())
+    {
+      uint32 bank = (reg[23] & 1) << 16;
+
+      do
+      {
+        uint32 index = addr & 0x1FFFE;
+        uint16 word = *(uint16 *)&vram[bank | (source & 0xFFFE)];
+
+        /* Intercept writes to Sprite Attribute Table */
+        if ((index & sat_base_mask) == satb)
+        {
+          *(uint16 *)&sat[index & sat_addr_mask] = word;
+        }
+
+        *(uint16 *)&vram[index] = word;
+        MARK_BG_DIRTY(index);
+        source++;
+        addr = (addr + reg[15]) & addr_mask;
+      }
+      while (--length);
+
+      dma_src = source;
+      return;
+    }
+
+    if (VRAM_128K_DRAM())
+    {
+      do
+      {
+        int src_idx = VRAM_128K_TO_64K_BYTE(source);
+        int dst_idx = VRAM_128K_TO_64K_BYTE(addr);
+        data = READ_BYTE(vram, src_idx);
+
+        if ((addr & (0x10000 | sat_base_mask)) == satb)
+        {
+          WRITE_BYTE(sat, (addr & sat_addr_mask) ^ 1, data);
+        }
+
+        WRITE_BYTE(vram, dst_idx, data);
+        MARK_BG_DIRTY(dst_idx);
+        source++;
+        addr = (addr + reg[15]) & addr_mask;
+      }
+      while (--length);
+
+      dma_src = source;
+      return;
+    }
+
+    do
+    {
+      /* Read byte from adjacent VRAM source address */
+      data = READ_BYTE(vram, source ^ 1);
+
+      /* Intercept writes to Sprite Attribute Table */
+      if ((addr & vram_mask & sat_base_mask) == satb)
+      {
+        /* Update internal SAT */
+        WRITE_BYTE(sat, (addr & sat_addr_mask) ^ 1, data);
+      }
+
+      /* Write byte to adjacent VRAM destination address */
+      WRITE_BYTE(vram, (addr ^ 1) & vram_mask, data);
+
+      /* Update pattern cache */
+      MARK_BG_DIRTY((addr & vram_mask));
+
+      /* Increment VRAM source address */
+      source++;
+
+      /* Increment VRAM destination address */
+      addr = (addr + reg[15]) & addr_mask;
+    }
+    while (--length);
+
+    /* Update DMA source address */
+    dma_src = source;
+  }
+}
+
+/* DMA Fill */
+static void vdp_dma_fill(unsigned int length)
+{
+  /* Check destination code (CD0-CD3) */
+  switch (code & 0x0F)
+  {
+    case 0x01:  /* VRAM */
+    {
+      int name;
+
+      /* Get source data from last written FIFO entry */
+      uint8 data = fifo[(fifo_idx+3)&3] >> 8;
+
+      /* 16-bit VRAM bus: whole words are written in 128K mode */
+      if (VRAM_128K_ACTIVE())
+      {
+        uint16 word = fifo[(fifo_idx+3)&3];
+
+        do
+        {
+          uint32 index = addr & 0x1FFFE;
+
+          /* Intercept writes to Sprite Attribute Table */
+          if ((index & sat_base_mask) == satb)
+          {
+            *(uint16 *)&sat[index & sat_addr_mask] = word;
+          }
+
+          *(uint16 *)&vram[index] = word;
+          MARK_BG_DIRTY(index);
+          addr = (addr + reg[15]) & addr_mask;
+        }
+        while (--length);
+        break;
+      }
+
+      if (VRAM_128K_DRAM())
+      {
+        do
+        {
+          int index = VRAM_128K_TO_64K_BYTE(addr);
+          if ((addr & (0x10000 | sat_base_mask)) == satb)
+          {
+            WRITE_BYTE(sat, (addr & sat_addr_mask) ^ 1, data);
+          }
+
+          WRITE_BYTE(vram, index, data);
+          MARK_BG_DIRTY(index);
+          addr = (addr + reg[15]) & addr_mask;
+        }
+        while (--length);
+        break;
+      }
+
+      do
+      {
+        /* Intercept writes to Sprite Attribute Table */
+        if ((addr & vram_mask & sat_base_mask) == satb)
+        {
+          /* Update internal SAT */
+          WRITE_BYTE(sat, (addr & sat_addr_mask) ^ 1, data);
+        }
+
+        /* Write byte to adjacent VRAM address */
+        WRITE_BYTE(vram, (addr ^ 1) & vram_mask, data);
+
+        /* Update pattern cache */
+        MARK_BG_DIRTY ((addr & vram_mask));
+
+        /* Increment VRAM address */
+        addr = (addr + reg[15]) & addr_mask;
+      }
+      while (--length);
+      break;
+    }
+
+    case 0x03:  /* CRAM */
+    {
+      /* Get source data from next available FIFO entry */
+      uint16 data = fifo[fifo_idx];
+
+      /* Extended palette */
+      if (EXT_PAL_ACTIVE())
+      {
+        do
+        {
+          cram_ext_w(addr, data);
+          addr = (addr + reg[15]) & addr_mask;
+        }
+        while (--length);
+        break;
+      }
+
+      /* Pack 16-bit bus data (BBB0GGG0RRR0) to 9-bit CRAM data (BBBGGGRRR) */
+      data = ((data & 0xE00) >> 3) | ((data & 0x0E0) >> 2) | ((data & 0x00E) >> 1);
+
+      do
+      {
+        /* Pointer to CRAM 9-bit word */
+        uint16 *p = (uint16 *)&cram[addr & 0x7E];
+
+        /* Check if CRAM data is being modified */
+        if (data != *p)
+        {
+          /* CRAM index (64 words) */
+          int index = (addr >> 1) & 0x3F;
+
+          /* Write CRAM data */
+          *p = data;
+
+          /* Color entry 0 of each palette is never displayed (transparent pixel) */
+          if (index & 0x0F)
+          {
+            /* Update color palette */
+            color_update_m5(index, data);
+          }
+
+          /* Update backdrop color */
+          if (index == border)
+          {
+            color_update_m5(0x00, data);
+          }
+        }
+          
+        /* Increment CRAM address */
+        addr = (addr + reg[15]) & addr_mask;
+      }
+      while (--length);
+      break;
+    }
+
+    case 0x05:  /* VSRAM */
+    {
+      /* Get source data from next available FIFO entry */
+      uint16 data = fifo[fifo_idx];
+
+      do
+      {
+        /* Write VSRAM data */
+        *(uint16 *)&vsram[addr & 0x7E] = data;
+          
+        /* Increment VSRAM address */
+        addr = (addr + reg[15]) & addr_mask;
+      }
+      while (--length);
+      break;
+    }
+
+    default:
+    {
+      /* invalid destination does nothing (Williams Greatest Hits after soft reset) */
+
+      /* address is still incremented */
+      addr = (addr + (reg[15] * length)) & addr_mask;
+    }
+  }
+}
