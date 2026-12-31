@@ -17,8 +17,9 @@ Get both from the [Releases page](../../releases/latest):
 | `MegaCDPlus_MiSTer_1.7.zip` | MiSTer FPGA (DE10-Nano) |
 | `MegaCDPlus_emulator_Windows_x64_1.7.zip` | RetroArch on Windows |
 | `MegaCDPlus_emulator_Linux_1.7.zip` | RetroArch on Linux, x86_64 and arm64 (built, not tested yet) |
+| `MegaCDPlus_tech_demos_1.7.zip` | Technical demos made by us, for both |
 
-**No games and no BIOS files are included.** CD games need your own Mega-CD BIOS.
+**No games and no BIOS files are included**, only our technical demos. CD games need your own Mega-CD BIOS.
 
 ## What it adds
 
@@ -54,6 +55,8 @@ main=MiSTer_MCDPlus
 **Emulator:** copy `megacdplus_libretro.dll` to RetroArch's `cores` folder and `megacdplus_libretro.info` to `info`, then load the **MegaCDPlus** core and a game.
 
 Full instructions, BIOS names and settings: [installation](docs/INSTALL.md).
+
+See it in action: [YouTube channel](https://www.youtube.com/@MEGACDPLUS).
 
 ## Repository
 

@@ -1014,13 +1014,13 @@ struct retro_core_option_v2_definition option_defs_us[] = {
    },
    {
       "genesis_plus_gx_svp_speed",
-      "Velocidad del chip SVP",
+      "SVP Chip Speed",
       NULL,
-      "MCD+: '100%' va igual que en la MiSTer. Con mas velocidad, los juegos 3D pueden ir mas suaves que en la placa.",
+      "MCD+: '100%' matches the MiSTer core. Higher speeds can make 3D games smoother than on MiSTer.",
       NULL,
       "hacks",
       {
-         { "100%", "100% (como la MiSTer)" },
+         { "100%", "100% (same as MiSTer)" },
          { "200%", NULL },
          { "400%", NULL },
          { NULL, NULL },
@@ -1043,9 +1043,9 @@ struct retro_core_option_v2_definition option_defs_us[] = {
    },
    {
       "genesis_plus_gx_color_counter",
-      "Contador de colores en pantalla",
+      "On-screen Colour Counter",
       NULL,
-      "MCD+: cuenta los colores distintos de la imagen dos veces por segundo y los escribe arriba a la derecha.",
+      "MCD+: counts the different colours in the picture twice per second and shows the number at the top right.",
       NULL,
       "video",
       {
