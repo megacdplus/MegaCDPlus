@@ -8,7 +8,7 @@ Everything that changes palette, sprites, video modes or the SVP stays off until
 
 **The emulator** is a libretro core for RetroArch on PC, with the same extensions, so a game made for one runs on the other.
 
-**[MCD+ Maker](#mcd-maker)** is a Windows program that improves your own Mega Drive games and creates new ones, with an AI that runs on your PC. **[Download MCD+ Maker 1.1](https://github.com/megacdplus/MegaCDPlus/releases/download/maker-v1.1/MCDPlus_Maker_1.1_Windows_x64.zip)** (9 MB).
+**[MCD+ Maker](#mcd-maker)** is a Windows program that turns your own Mega Drive games into MegaCDPlus games and creates new ones, with an AI that runs on your PC. **[Download MCD+ Maker 1.2](https://github.com/megacdplus/MegaCDPlus/releases/download/maker-v1.2/MCDPlus_Maker_1.2_Windows_x64.zip)** (9 MB).
 
 ## Download
 
@@ -21,12 +21,12 @@ Everything that changes palette, sprites, video modes or the SVP stays off until
 | `MegaCDPlus_emulator_Linux_1.7.zip` | RetroArch on Linux, x86_64 and arm64 (built, not tested yet) |
 | `MegaCDPlus_tech_demos_1.7.zip` | Technical demos made by us, for both |
 
-**MCD+ Maker**, from the [Maker 1.1 release](https://github.com/megacdplus/MegaCDPlus/releases/tag/maker-v1.1):
+**MCD+ Maker**, from the [Maker 1.2 release](https://github.com/megacdplus/MegaCDPlus/releases/tag/maker-v1.2):
 
 | File | For |
 |---|---|
-| [`MCDPlus_Maker_1.1_Windows_x64.zip`](https://github.com/megacdplus/MegaCDPlus/releases/download/maker-v1.1/MCDPlus_Maker_1.1_Windows_x64.zip) | Windows 10/11, 64-bit |
-| [`MCDPlus_Maker_1.1_extras.zip`](https://github.com/megacdplus/MegaCDPlus/releases/download/maker-v1.1/MCDPlus_Maker_1.1_extras.zip) | Optional: NES and GBA cores and the MiSTer core |
+| [`MCDPlus_Maker_1.2_Windows_x64.zip`](https://github.com/megacdplus/MegaCDPlus/releases/download/maker-v1.2/MCDPlus_Maker_1.2_Windows_x64.zip) | Windows 10/11, 64-bit |
+| [`MCDPlus_Maker_1.2_extras.zip`](https://github.com/megacdplus/MegaCDPlus/releases/download/maker-v1.2/MCDPlus_Maker_1.2_extras.zip) | Optional: NES and GBA cores and the MiSTer core |
 
 **No games and no BIOS files are included**, only our technical demos. CD games need your own Mega-CD BIOS.
 
@@ -44,13 +44,22 @@ Everything that changes palette, sprites, video modes or the SVP stays off until
 | Private | The AI runs on your PC. Nothing is sent unless you choose to share how you did it |
 | Languages | English and Spanish |
 
-1. [Download the program](https://github.com/megacdplus/MegaCDPlus/releases/download/maker-v1.1/MCDPlus_Maker_1.1_Windows_x64.zip) and unzip it.
+1. [Download the program](https://github.com/megacdplus/MegaCDPlus/releases/download/maker-v1.2/MCDPlus_Maker_1.2_Windows_x64.zip) and unzip it.
 2. Open `MCD+ Maker.bat`.
 3. In the **AI** tab, download the AI once (about 13 GB).
 
-A graphics card with 8 GB or more and 16 GB of RAM are recommended. It works best on the first minutes of a game and cannot improve music by itself. The program is not signed, so Windows may show a warning. Improved games need MegaCDPlus 1.7 to show everything.
+| AI requirements | Minimum | Recommended |
+|---|---|---|
+| Graphics card | **4 GB** of VRAM: NVIDIA, AMD or Intel with Vulkan | **8 GB** of VRAM or more: NVIDIA RTX or AMD Radeon RX |
+| RAM | 16 GB | 32 GB |
+| Free disk space | 16 GB | SSD with 20 GB |
+| System | Windows 10, 64-bit | Windows 11, 64-bit |
 
-**En español:** MCD+ Maker mejora tus juegos de Mega Drive y crea otros nuevos con una IA que funciona en tu PC, sin cuotas. [Descárgalo aquí](https://github.com/megacdplus/MegaCDPlus/releases/download/maker-v1.1/MCDPlus_Maker_1.1_Windows_x64.zip), descomprímelo y abre `MCD+ Maker.bat`.
+Measured on an RTX 5070 with its memory limited: about 24 tokens per second with 4 GB, 31 with 6 GB and 42 with 8 GB. Without a graphics card it runs on the processor only: very slow, and 32 GB of RAM. Tested on NVIDIA RTX 5070 and AMD RX 9060 XT; Intel cards and older NVIDIA cards are not tested.
+
+Nothing else to install: Microsoft Visual C++ is included. It works best on the first minutes of a game and cannot improve music by itself. The program is not signed, so Windows may show a warning. Improved games need MegaCDPlus 1.7 to show everything.
+
+**En español:** MCD+ Maker transforma tus juegos de Mega Drive a MegaCDPlus y crea otros nuevos con una IA que funciona en tu PC, sin cuotas. [Descárgalo aquí](https://github.com/megacdplus/MegaCDPlus/releases/download/maker-v1.2/MCDPlus_Maker_1.2_Windows_x64.zip), descomprímelo y abre `MCD+ Maker.bat`. Para la IA: **mínimo** gráfica de 4 GB y 16 GB de RAM; **recomendado** 8 GB o más y 32 GB de RAM.
 
 ## What it adds
 
